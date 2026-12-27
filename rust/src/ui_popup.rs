@@ -635,7 +635,9 @@ impl PopupState {
             d2d.draw_text(&upd_txt, &tf_upd, rectf(468.0, 32.0, 166.0, 14.0), upd_col);
         }
         let chosen_src = UbillingSource::from_key_or_default(&cfg.ubilling_source);
-        let src_hdr_lbl = if cfg.provider == "alerts_in_ua" {
+        let src_hdr_lbl = if cfg.provider == "neptun" {
+            "NEPTUN · neptun.in.ua"
+        } else if cfg.provider == "alerts_in_ua" {
             "Alerts.in.ua · v2"
         } else {
             chosen_src.display_label()
@@ -701,6 +703,17 @@ impl PopupState {
         d2d.stroke_rr(lod_r, 6.0, z_bd, 1.0);
         let tf_lod = d2d.make_text_format("Segoe UI", 10.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         d2d.draw_text(lod_txt, &tf_lod, lod_r, z_fg);
+
+        // Mandatory NEPTUN attribution badge when NEPTUN is active
+        if cfg.provider == "neptun" {
+            let attr_txt = crate::neptun_provider::NeptunProvider::attribution(en);
+            let attr_w = (attr_txt.chars().count() as f32 * 5.8 + 18.0).max(168.0);
+            let attr_r = rectf(lod_r.right + 6.0, lod_r.top, attr_w, 24.0);
+            d2d.fill_rr(attr_r, 6.0, z_bg);
+            d2d.stroke_rr(attr_r, 6.0, z_bd, 1.0);
+            let tf_attr = d2d.make_text_format("Segoe UI", 9.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            d2d.draw_text(attr_txt, &tf_attr, attr_r, z_fg);
+        }
 
         let draw_zbtn = |r: D2D_RECT_F, hovered: bool| {
             d2d.fill_rr(r, 6.0, if hovered { z_hv } else { z_bg });
@@ -802,7 +815,9 @@ impl PopupState {
             // Ubilling source variant dropdown button
             d2d.fill_rr(lay.source_combo, 8.0, if self.hover_hit == PopupHit::SourceCombo { surf.ctrl_hover } else { surf.ctrl_bg });
             d2d.stroke_rr(lay.source_combo, 8.0, surf.ctrl_border, 1.0);
-            let src_btn_txt = if cfg.provider == "alerts_in_ua" {
+            let src_btn_txt = if cfg.provider == "neptun" {
+                "NEPTUN".to_string()
+            } else if cfg.provider == "alerts_in_ua" {
                 "Alerts.in.ua v2".to_string()
             } else {
                 format!("source: {}", chosen_src.key())
@@ -957,7 +972,38 @@ impl PopupState {
                         .widget_id
                         .as_deref()
                         .or_else(|| self.map_data.widget_id_for_territory(&feat.id));
-                    if let Some(rid) = wid_opt {
+                    let direct_rec = provider_resp.and_then(|pr| pr.records.get(&feat.id));
+                    if let Some(rec) = direct_rec.filter(|_| feat.level != AdminLevel::Oblast) {
+                        let line_st = match rec.state {
+                            TerritoryAlertState::Alert => {
+                                let dur = rec
+                                    .changed_at
+                                    .as_deref()
+                                    .map(|s| format_duration_lang(s, None, en))
+                                    .unwrap_or_default();
+                                if dur.is_empty() {
+                                    if en { "Alert active" } else { "Триває тривога" }.to_string()
+                                } else if en {
+                                    format!("Alert active · {dur}")
+                                } else {
+                                    format!("Триває тривога · {dur}")
+                                }
+                            }
+                            TerritoryAlertState::PartialAlert => {
+                                if en { "Partial alert" } else { "Часткова тривога" }.to_string()
+                            }
+                            TerritoryAlertState::Warning => {
+                                if en { "Yellow alert level" } else { "Жовтий рівень загрози" }.to_string()
+                            }
+                            TerritoryAlertState::Clear => {
+                                if en { "No alert" } else { "Тривоги немає" }.to_string()
+                            }
+                            TerritoryAlertState::NoData => {
+                                if en { "No data" } else { "Немає даних" }.to_string()
+                            }
+                        };
+                        out.push(line_st);
+                    } else if let Some(rid) = wid_opt {
                         let line_st = if let Some(pr) = provider_resp {
                             match pr.state_for_widget_id(rid) {
                                 TerritoryAlertState::Alert => {

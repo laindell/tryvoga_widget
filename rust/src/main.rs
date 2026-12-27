@@ -5,6 +5,7 @@ mod api;
 mod config;
 mod d2d;
 mod map_renderer;
+mod neptun_provider;
 mod provider;
 mod regions;
 mod taskbar;
@@ -94,6 +95,7 @@ const MENU_QUIT: usize = 140;
 const MENU_PROVIDER_AIU: usize = 150;
 const MENU_TOKEN_PASTE: usize = 151;
 const MENU_TOKEN_CLEAR: usize = 152;
+const MENU_PROVIDER_NEPTUN: usize = 153;
 const MENU_REGION_BASE: usize = 1000;
 const MENU_SOURCE_BASE: usize = 2000;
 
@@ -459,6 +461,13 @@ fn apply_action_menu(app: &mut AppState, cmd: usize) {
         }
         MENU_LANG_UK => { app.cfg.language = "uk".into(); app.cfg.save(); render_all(app); }
         MENU_LANG_EN => { app.cfg.language = "en".into(); app.cfg.save(); render_all(app); }
+        MENU_PROVIDER_NEPTUN => {
+            app.cfg.provider = "neptun".to_string();
+            app.cfg.save();
+            app.rate_limit_until = None;
+            trigger_fetch(app);
+            render_all(app);
+        }
         MENU_PROVIDER_AIU => {
             app.cfg.provider = "alerts_in_ua".to_string();
             app.cfg.save();
@@ -554,12 +563,20 @@ fn show_context_menu(owner: HWND) {
 
         if let Ok(src_sub) = CreatePopupMenu() {
             let active_src = UbillingSource::from_key_or_default(&cur_source);
-            let is_ub = cur_provider != "alerts_in_ua";
+            let is_ub = cur_provider == "ubilling";
+            let is_nep = cur_provider == "neptun";
+            let is_aiu = cur_provider == "alerts_in_ua";
             for (idx, &src) in UbillingSource::ALL.iter().enumerate() {
                 add_item(src_sub, MENU_SOURCE_BASE + idx, src.menu_label(en), is_ub && src == active_src);
             }
             let _ = AppendMenuW(src_sub, MF_SEPARATOR, 0, PCWSTR::null());
-            add_item(src_sub, MENU_PROVIDER_AIU, "Alerts.in.ua (API v2)", !is_ub);
+            add_item(
+                src_sub,
+                MENU_PROVIDER_NEPTUN,
+                if en { "NEPTUN (oblasts + districts)" } else { "NEPTUN (області + райони)" },
+                is_nep,
+            );
+            add_item(src_sub, MENU_PROVIDER_AIU, "Alerts.in.ua (API v2)", is_aiu);
             let paste_lbl = if cur_tok.is_empty() {
                 if en { "Paste Alerts.in.ua token from clipboard" } else { "Вставити токен Alerts.in.ua з буфера" }.to_string()
             } else {
@@ -639,7 +656,9 @@ fn show_source_dropdown(popup_hwnd: HWND, anchor_x_phys: i32, anchor_y_phys: i32
     });
     let Some((cur_src, cur_provider, cur_tok, en)) = info else { return };
     let active = UbillingSource::from_key_or_default(&cur_src);
-    let is_ub = cur_provider != "alerts_in_ua";
+    let is_ub = cur_provider == "ubilling";
+    let is_nep = cur_provider == "neptun";
+    let is_aiu = cur_provider == "alerts_in_ua";
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let add_item = |id, label: &str, checked: bool| {
@@ -651,7 +670,12 @@ fn show_source_dropdown(popup_hwnd: HWND, anchor_x_phys: i32, anchor_y_phys: i32
             add_item(MENU_SOURCE_BASE + idx, src.menu_label(en), is_ub && src == active);
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        add_item(MENU_PROVIDER_AIU, "Alerts.in.ua (API v2)", !is_ub);
+        add_item(
+            MENU_PROVIDER_NEPTUN,
+            if en { "NEPTUN (oblasts + districts)" } else { "NEPTUN (області + райони)" },
+            is_nep,
+        );
+        add_item(MENU_PROVIDER_AIU, "Alerts.in.ua (API v2)", is_aiu);
         let paste_lbl = if cur_tok.is_empty() {
             if en { "Paste Alerts.in.ua token from clipboard" } else { "Вставити токен Alerts.in.ua з буфера" }.to_string()
         } else {

@@ -87,6 +87,11 @@ pub enum ProviderError {
     Network {
         message: String,
     },
+    StaleData {
+        age_sec: u64,
+        max_age_sec: u64,
+        message: String,
+    },
     InvalidFormat {
         reason: String,
     },
@@ -106,6 +111,10 @@ impl ProviderError {
 
     pub fn is_auth_error(&self) -> bool {
         matches!(self, Self::Unauthorized { .. } | Self::Forbidden { .. })
+    }
+
+    pub fn is_stale(&self) -> bool {
+        matches!(self, Self::StaleData { .. })
     }
 
     pub fn retry_after_sec(&self) -> Option<u64> {
@@ -150,6 +159,13 @@ impl ProviderError {
                     if en { "Network error" } else { "Помилка мережі" }.to_string()
                 } else {
                     message.clone()
+                }
+            }
+            Self::StaleData { age_sec, .. } => {
+                if en {
+                    format!("Stale data ({age_sec}s old)")
+                } else {
+                    format!("Застарілі дані ({age_sec} с)")
                 }
             }
             Self::InvalidFormat { reason } => {

@@ -9,10 +9,11 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 
 use crate::alerts_in_ua_provider::AlertsInUaProvider;
 use crate::config::{log_warn, to_wide_null};
+use crate::neptun_provider::NeptunProvider;
 use crate::provider::{
     AlertProvider, FetchOptions, ProviderResponse, ProviderSourceInfo, TerritoryAlertState,
 };
@@ -34,6 +35,18 @@ pub struct SimpleDateTime {
 impl SimpleDateTime {
     pub fn now_local() -> Self {
         let st: SYSTEMTIME = unsafe { GetLocalTime() };
+        Self {
+            year: st.wYear as i32,
+            month: st.wMonth as u32,
+            day: st.wDay as u32,
+            hour: st.wHour as u32,
+            minute: st.wMinute as u32,
+            second: st.wSecond as u32,
+        }
+    }
+
+    pub fn now_utc() -> Self {
+        let st: SYSTEMTIME = unsafe { GetSystemTime() };
         Self {
             year: st.wYear as i32,
             month: st.wMonth as u32,
@@ -99,7 +112,14 @@ pub fn format_duration_lang(raw_changed: &str, now: Option<SimpleDateTime>, en: 
     let Some(dt) = parse_changed_timestamp(raw_changed) else {
         return String::new();
     };
-    let ref_dt = now.unwrap_or_else(SimpleDateTime::now_local);
+    let is_utc = raw_changed.trim().ends_with('Z');
+    let ref_dt = now.unwrap_or_else(|| {
+        if is_utc {
+            SimpleDateTime::now_utc()
+        } else {
+            SimpleDateTime::now_local()
+        }
+    });
     let delta_sec = ref_dt.to_epoch_seconds() - dt.to_epoch_seconds();
     if delta_sec < 0 {
         return if en { "just now" } else { "щойно" }.to_string();
@@ -431,8 +451,13 @@ pub fn fetch_alerts_for_source(source_key: &str) -> AlertSnapshot {
 }
 
 static AIU_PROVIDER_CACHE: OnceLock<Mutex<Option<(String, AlertsInUaProvider)>>> = OnceLock::new();
+static NEPTUN_PROVIDER_CACHE: OnceLock<NeptunProvider> = OnceLock::new();
 
 pub fn fetch_alerts_for_config(provider_key: &str, ubilling_source: &str, aiu_token: &str) -> AlertSnapshot {
+    if provider_key == "neptun" {
+        let provider = NEPTUN_PROVIDER_CACHE.get_or_init(NeptunProvider::new);
+        return fetch_alerts_with_provider(provider);
+    }
     if provider_key == "alerts_in_ua" {
         let trimmed = aiu_token.trim().to_string();
         let cache_mutex = AIU_PROVIDER_CACHE.get_or_init(|| Mutex::new(None));

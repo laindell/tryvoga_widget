@@ -17,7 +17,7 @@ const SHORTCUT_NAME: &str = "Віджет Тривога.lnk";
 const RUN_REG_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const VALID_POPUP_THEMES: &[&str] = &["auto", "transparent", "dark", "light"];
 const VALID_LANGUAGES: &[&str] = &["uk", "en"];
-const VALID_PROVIDERS: &[&str] = &["ubilling", "alerts_in_ua"];
+const VALID_PROVIDERS: &[&str] = &["ubilling", "alerts_in_ua", "neptun"];
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 
 static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
