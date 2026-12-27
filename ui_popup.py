@@ -447,8 +447,9 @@ class _HeaderCard(QWidget):
             nb_list = ", ".join(REGION_BY_ID[n].short_name for n in status.nearby_regions[:4])
             if len(status.nearby_regions) > 4:
                 nb_list += f" +{len(status.nearby_regions) - 4}"
+            prefix = "тривога в сусідній області" if len(status.nearby_regions) == 1 else "тривога в сусідніх областях"
             self.lbl_title.setText(f"Тривога поруч{tag}")
-            self.lbl_subtitle.setText(f"{name}  ·  активно: {nb_list}")
+            self.lbl_subtitle.setText(f"{name}  ·  {prefix}: {nb_list}")
             accent = "#8a5a00" if light else "#f2c14e"
         elif status.level == "clear":
             self.lbl_title.setText(f"Тривоги немає{tag}")
