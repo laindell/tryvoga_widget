@@ -1,6 +1,6 @@
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::Networking::WinHttp::{
@@ -12,10 +12,14 @@ use windows::Win32::Networking::WinHttp::{
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 
 use crate::alerts_in_ua_provider::AlertsInUaProvider;
-use crate::config::{log_warn, to_wide_null};
+use crate::config::{log_warn, to_wide_null, WidgetConfig};
 use crate::neptun_provider::NeptunProvider;
 use crate::provider::{
     AlertProvider, FetchOptions, ProviderResponse, ProviderSourceInfo, TerritoryAlertState,
+};
+use crate::provider_manager::{
+    FreshnessPolicy, ManagedFetchResult, ProviderManager, ProviderManagerConfig,
+    ProviderSelectionMode, StatusConflict,
 };
 use crate::regions::{neighbors_of, normalize_region_name, region_by_id, resolve_region_by_coords, REGIONS};
 use crate::ubilling_provider::{parse_ubilling_response, UbillingProvider, UbillingSource};
@@ -152,6 +156,7 @@ pub enum AlertLevel {
     Alert,
     Warning,
     Nearby,
+    Uncertain,
     Clear,
     NoData,
     Error,
@@ -163,7 +168,12 @@ pub struct AlertSnapshot {
     pub states: HashMap<&'static str, TerritoryAlertState>,
     pub changed_at: HashMap<&'static str, String>,
     pub fetched_at: Option<SimpleDateTime>,
+    pub last_success_at: Option<SimpleDateTime>,
     pub source: String,
+    pub active_source_label: String,
+    pub used_fallback: bool,
+    pub source_error_note: Option<String>,
+    pub conflicts: Vec<StatusConflict>,
     pub source_info: Option<ProviderSourceInfo>,
     pub provider_response: Option<ProviderResponse>,
     pub rate_limit_retry_after_sec: Option<u64>,
@@ -178,7 +188,12 @@ impl AlertSnapshot {
             states: HashMap::new(),
             changed_at: HashMap::new(),
             fetched_at: None,
+            last_success_at: None,
             source: String::new(),
+            active_source_label: String::new(),
+            used_fallback: false,
+            source_error_note: Some(msg.clone()),
+            conflicts: Vec::new(),
             source_info: None,
             provider_response: None,
             rate_limit_retry_after_sec: None,
@@ -204,8 +219,8 @@ impl AlertSnapshot {
                 TerritoryAlertState::Clear => {
                     alerts.insert(info.id, false);
                 }
-                // Explicit null/no_data must NEVER be added to `alerts` as false
-                TerritoryAlertState::NoData => {}
+                // Explicit null/no_data/uncertain must NEVER be added to `alerts` as false
+                TerritoryAlertState::NoData | TerritoryAlertState::Uncertain => {}
             }
             if let Some(ref ch) = rec.changed_at {
                 changed_at.insert(info.id, ch.clone());
@@ -225,12 +240,50 @@ impl AlertSnapshot {
             states,
             changed_at,
             fetched_at,
-            source: source_label,
+            last_success_at: fetched_at,
+            source: source_label.clone(),
+            active_source_label: source_label,
+            used_fallback: false,
+            source_error_note: None,
+            conflicts: Vec::new(),
             source_info,
             provider_response: Some(resp),
             rate_limit_retry_after_sec: None,
             error: None,
             unmapped_keys,
+        }
+    }
+
+    pub fn from_managed_result(res: ManagedFetchResult) -> Self {
+        let active_label = res.active_source_label.clone();
+        let used_fallback = res.used_fallback;
+        let last_success_at = res.last_success_at;
+        let primary_err = res.primary_error.clone();
+        let conflicts = res.conflicts.conflicts.clone();
+        let first_err = res.errors.first().map(|(_, e)| e.clone());
+
+        if let Some(resp) = res.response {
+            let mut snap = Self::from_provider_response(resp);
+            if !active_label.is_empty() {
+                snap.active_source_label = active_label;
+            }
+            snap.used_fallback = used_fallback;
+            snap.last_success_at = last_success_at.or(snap.fetched_at);
+            snap.source_error_note = primary_err.map(|e| e.user_message(false));
+            snap.conflicts = conflicts;
+            snap
+        } else {
+            let err_opt = primary_err.or(first_err);
+            let msg = err_opt
+                .as_ref()
+                .map(|e| e.user_message(false))
+                .unwrap_or_else(|| "Усі джерела недоступні".to_string());
+            let mut snap = Self::error(msg);
+            snap.last_success_at = last_success_at;
+            snap.used_fallback = used_fallback;
+            snap.rate_limit_retry_after_sec = err_opt.and_then(|e| e.retry_after_sec());
+            snap.conflicts = conflicts;
+            snap
         }
     }
 
@@ -316,10 +369,11 @@ pub fn evaluate_region_status(
         .collect();
     let duration_text = format_duration_uk(&changed_raw, now);
 
-    // Strictly forbid turning missing data (NoData) into Clear
+    // Strictly forbid turning missing data (NoData) or conflicting data (Uncertain) into Clear
     let level = match own_state {
         TerritoryAlertState::Alert | TerritoryAlertState::PartialAlert => AlertLevel::Alert,
         TerritoryAlertState::Warning => AlertLevel::Warning,
+        TerritoryAlertState::Uncertain => AlertLevel::Uncertain,
         TerritoryAlertState::Clear if !nearby.is_empty() => AlertLevel::Nearby,
         TerritoryAlertState::Clear => AlertLevel::Clear,
         TerritoryAlertState::NoData => AlertLevel::NoData,
@@ -450,32 +504,84 @@ pub fn fetch_alerts_for_source(source_key: &str) -> AlertSnapshot {
     fetch_alerts_with_provider(&provider)
 }
 
-static AIU_PROVIDER_CACHE: OnceLock<Mutex<Option<(String, AlertsInUaProvider)>>> = OnceLock::new();
-static NEPTUN_PROVIDER_CACHE: OnceLock<NeptunProvider> = OnceLock::new();
+static AIU_PROVIDER_CACHE: OnceLock<Mutex<Option<(String, Arc<AlertsInUaProvider>)>>> = OnceLock::new();
+static NEPTUN_PROVIDER_CACHE: OnceLock<Arc<NeptunProvider>> = OnceLock::new();
+static PROVIDER_MANAGER_CACHE: OnceLock<Mutex<ProviderManager>> = OnceLock::new();
+
+fn cached_aiu_provider(token: &str) -> Option<Arc<AlertsInUaProvider>> {
+    let trimmed = token.trim().to_string();
+    let cache_mutex = AIU_PROVIDER_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache_mutex.lock().ok()?;
+    let needs_new = guard
+        .as_ref()
+        .map(|(tok, _)| tok != &trimmed)
+        .unwrap_or(true);
+    if needs_new {
+        *guard = Some((trimmed.clone(), Arc::new(AlertsInUaProvider::new(trimmed))));
+    }
+    guard.as_ref().map(|(_, p)| Arc::clone(p))
+}
+
+fn cached_neptun_provider() -> Arc<NeptunProvider> {
+    Arc::clone(NEPTUN_PROVIDER_CACHE.get_or_init(|| Arc::new(NeptunProvider::new())))
+}
+
+pub fn fetch_alerts_managed(cfg: &WidgetConfig) -> AlertSnapshot {
+    let mode = ProviderSelectionMode::from_key_or_default(&cfg.selection_mode);
+    let fallback_id = if cfg.fallback_provider == "none" || cfg.fallback_provider == cfg.provider {
+        None
+    } else {
+        Some(cfg.fallback_provider.clone())
+    };
+    let mgr_cfg = ProviderManagerConfig {
+        mode,
+        primary_id: cfg.provider.clone(),
+        fallback_id,
+        freshness: FreshnessPolicy::default(),
+    };
+
+    let mgr_mutex = PROVIDER_MANAGER_CACHE
+        .get_or_init(|| Mutex::new(ProviderManager::new(ProviderManagerConfig::default())));
+    let mut mgr = match mgr_mutex.lock() {
+        Ok(g) => g,
+        Err(_) => return AlertSnapshot::error("Provider manager lock error".to_string()),
+    };
+
+    mgr.set_config(mgr_cfg);
+    mgr.register(Arc::new(UbillingProvider::from_source_key(
+        &cfg.ubilling_source,
+    )));
+    mgr.register(cached_neptun_provider());
+    let token = cfg.effective_alerts_in_ua_token();
+    if !token.is_empty() || cfg.provider == "alerts_in_ua" || cfg.fallback_provider == "alerts_in_ua" {
+        if let Some(aiu) = cached_aiu_provider(&token) {
+            mgr.register(aiu);
+        }
+    }
+
+    let res = mgr.fetch(FetchOptions::default());
+    if let Some(ref pe) = res.primary_error {
+        if res.used_fallback {
+            log_warn(&format!(
+                "Primary provider '{}' failed ({pe}); switched to fallback '{}'",
+                cfg.provider,
+                res.active_provider_id.as_deref().unwrap_or("?")
+            ));
+        }
+    }
+    AlertSnapshot::from_managed_result(res)
+}
 
 pub fn fetch_alerts_for_config(provider_key: &str, ubilling_source: &str, aiu_token: &str) -> AlertSnapshot {
     if provider_key == "neptun" {
-        let provider = NEPTUN_PROVIDER_CACHE.get_or_init(NeptunProvider::new);
-        return fetch_alerts_with_provider(provider);
+        let provider = cached_neptun_provider();
+        return fetch_alerts_with_provider(provider.as_ref());
     }
     if provider_key == "alerts_in_ua" {
-        let trimmed = aiu_token.trim().to_string();
-        let cache_mutex = AIU_PROVIDER_CACHE.get_or_init(|| Mutex::new(None));
-        let mut guard = match cache_mutex.lock() {
-            Ok(g) => g,
-            Err(_) => return AlertSnapshot::error("Cache lock error".to_string()),
-        };
-        let needs_new = guard
-            .as_ref()
-            .map(|(tok, _)| tok != &trimmed)
-            .unwrap_or(true);
-        if needs_new {
-            *guard = Some((trimmed.clone(), AlertsInUaProvider::new(trimmed)));
-        }
-        let Some((_, ref provider)) = *guard else {
+        let Some(provider) = cached_aiu_provider(aiu_token) else {
             return AlertSnapshot::error("Alerts.in.ua provider unavailable".to_string());
         };
-        return fetch_alerts_with_provider(provider);
+        return fetch_alerts_with_provider(provider.as_ref());
     }
     fetch_alerts_for_source(ubilling_source)
 }

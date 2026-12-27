@@ -53,7 +53,7 @@ fn fbm(x: f32, y: f32, seed: i32, octaves: usize) -> f32 {
 /// Generate a premultiplied BGRA textured diagonal brush wash (lower-left -> upper-right)
 /// matching the exact silhouette of the Python version, with native full-res grain.
 pub fn generate_wash_bgra(level: AlertLevel, width: u32, height: u32, is_light: bool) -> Option<Vec<u8>> {
-    if matches!(level, AlertLevel::Error | AlertLevel::NoData) || width == 0 || height == 0 {
+    if matches!(level, AlertLevel::Error | AlertLevel::NoData | AlertLevel::Uncertain) || width == 0 || height == 0 {
         return None;
     }
     // Render at half-res (super crisp & 4x less RAM/time in Rust)
@@ -156,7 +156,7 @@ pub fn generate_wash_bgra(level: AlertLevel, width: u32, height: u32, is_light: 
                         (72.0, 198.0, 132.0, a)
                     }
                 }
-                AlertLevel::Error | AlertLevel::NoData => unreachable!(),
+                AlertLevel::Error | AlertLevel::NoData | AlertLevel::Uncertain => unreachable!(),
             };
 
             if a_f > 0.5 {

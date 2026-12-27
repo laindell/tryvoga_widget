@@ -543,9 +543,10 @@ fn parse_neptun_level(val: Option<&Value>) -> Result<TerritoryAlertState, Provid
 
 fn state_priority(s: TerritoryAlertState) -> u8 {
     match s {
-        TerritoryAlertState::Alert => 4,
-        TerritoryAlertState::Warning => 3,
-        TerritoryAlertState::PartialAlert => 2,
+        TerritoryAlertState::Alert => 5,
+        TerritoryAlertState::Warning => 4,
+        TerritoryAlertState::PartialAlert => 3,
+        TerritoryAlertState::Uncertain => 2,
         TerritoryAlertState::Clear => 1,
         TerritoryAlertState::NoData => 0,
     }

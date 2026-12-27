@@ -150,6 +150,7 @@ pub enum TerritoryStatus {
     Warning,
     PartialAlert,
     Alert,
+    Uncertain,
     NoData,
 }
 
@@ -445,6 +446,8 @@ pub struct MultiLevelPalette {
     pub alert_border: Rgba,
     pub alert_sel_fill: Rgba,
     pub alert_sel_border: Rgba,
+    pub uncertain_fill: Rgba,
+    pub uncertain_border: Rgba,
     pub no_data_fill: Rgba,
     pub no_data_border: Rgba,
     pub sel_district_fill: Rgba,
@@ -477,6 +480,8 @@ pub const DARK_MULTILEVEL_PAL: MultiLevelPalette = MultiLevelPalette {
     alert_border: Rgba::hex(0x6e221e, 1.0),
     alert_sel_fill: Rgba::hex(0xd9443b, 1.0),
     alert_sel_border: Rgba::hex(0xffd6d3, 1.0),
+    uncertain_fill: Rgba::hex(0x6e2c49, 1.0),
+    uncertain_border: Rgba::hex(0xf472b6, 1.0),
     no_data_fill: Rgba::hex(0x1f2024, 1.0),
     no_data_border: Rgba::hex(0x34363d, 1.0),
     sel_district_fill: Rgba::u8(56, 189, 248, 42),
@@ -509,6 +514,8 @@ pub const LIGHT_MULTILEVEL_PAL: MultiLevelPalette = MultiLevelPalette {
     alert_border: Rgba::hex(0x9e2419, 1.0),
     alert_sel_fill: Rgba::hex(0xc42b1c, 1.0),
     alert_sel_border: Rgba::hex(0xffffff, 1.0),
+    uncertain_fill: Rgba::hex(0xfce7f3, 1.0),
+    uncertain_border: Rgba::hex(0xbe185d, 1.0),
     no_data_fill: Rgba::hex(0xcfd5de, 1.0),
     no_data_border: Rgba::hex(0xadb6c4, 1.0),
     sel_district_fill: Rgba::u8(3, 105, 161, 36),
@@ -530,6 +537,7 @@ pub fn status_fill_color(pal: &MultiLevelPalette, status: TerritoryStatus, is_se
         (TerritoryStatus::Alert, true) => pal.alert_sel_fill,
         (TerritoryStatus::Alert, false) => pal.alert_fill,
         (TerritoryStatus::PartialAlert, _) => pal.partial_alert_fill,
+        (TerritoryStatus::Uncertain, _) => pal.uncertain_fill,
         (TerritoryStatus::Warning, _) => pal.warning_fill,
         (TerritoryStatus::Nearby, _) => pal.nearby_fill,
         (TerritoryStatus::Clear, true) => pal.clear_sel_fill,
@@ -543,6 +551,7 @@ pub fn status_border_color(pal: &MultiLevelPalette, status: TerritoryStatus, is_
         (TerritoryStatus::Alert, true) => pal.alert_sel_border,
         (TerritoryStatus::Alert, false) => pal.alert_border,
         (TerritoryStatus::PartialAlert, _) => pal.partial_alert_border,
+        (TerritoryStatus::Uncertain, _) => pal.uncertain_border,
         (TerritoryStatus::Warning, _) => pal.warning_border,
         (TerritoryStatus::Nearby, _) => pal.nearby_border,
         (TerritoryStatus::Clear, true) => pal.clear_sel_border,
@@ -1990,6 +1999,7 @@ pub fn draw_multilevel_map(
         let mut fill = match st {
             TerritoryStatus::Alert => pal.alert_sel_fill,
             TerritoryStatus::PartialAlert => pal.partial_alert_fill,
+            TerritoryStatus::Uncertain => pal.uncertain_border,
             TerritoryStatus::Warning => pal.warning_border,
             TerritoryStatus::Nearby => pal.nearby_border,
             TerritoryStatus::Clear if is_sel => pal.clear_sel_border,
@@ -2059,7 +2069,7 @@ pub fn draw_multilevel_map(
                 4
             } else if is_hov {
                 3
-            } else if matches!(st, TerritoryStatus::Alert | TerritoryStatus::PartialAlert | TerritoryStatus::Warning) {
+            } else if matches!(st, TerritoryStatus::Alert | TerritoryStatus::PartialAlert | TerritoryStatus::Warning | TerritoryStatus::Uncertain) {
                 2
             } else {
                 1
@@ -2778,6 +2788,7 @@ mod tests {
                 TerritoryStatus::Warning,
                 TerritoryStatus::PartialAlert,
                 TerritoryStatus::Alert,
+                TerritoryStatus::Uncertain,
                 TerritoryStatus::NoData,
             ] {
                 assert!(cols.insert(rgb_key(status_fill_color(&pal, st, false))), "duplicate fill for {st:?}");

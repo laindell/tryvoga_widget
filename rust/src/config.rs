@@ -18,6 +18,8 @@ const RUN_REG_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const VALID_POPUP_THEMES: &[&str] = &["auto", "transparent", "dark", "light"];
 const VALID_LANGUAGES: &[&str] = &["uk", "en"];
 const VALID_PROVIDERS: &[&str] = &["ubilling", "alerts_in_ua", "neptun"];
+const VALID_SELECTION_MODES: &[&str] = &["auto", "manual"];
+const VALID_FALLBACK_PROVIDERS: &[&str] = &["ubilling", "alerts_in_ua", "neptun", "none"];
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 
 static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -96,6 +98,12 @@ fn default_ubilling_source() -> String {
 fn default_provider() -> String {
     "ubilling".to_string()
 }
+fn default_selection_mode() -> String {
+    "auto".to_string()
+}
+fn default_fallback_provider() -> String {
+    "neptun".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WidgetConfig {
@@ -123,6 +131,10 @@ pub struct WidgetConfig {
     pub ubilling_source: String,
     #[serde(default = "default_provider")]
     pub provider: String,
+    #[serde(default = "default_selection_mode")]
+    pub selection_mode: String,
+    #[serde(default = "default_fallback_provider")]
+    pub fallback_provider: String,
     #[serde(default)]
     pub alerts_in_ua_token: String,
 }
@@ -142,6 +154,8 @@ impl Default for WidgetConfig {
             language: "uk".to_string(),
             ubilling_source: "default".to_string(),
             provider: "ubilling".to_string(),
+            selection_mode: "auto".to_string(),
+            fallback_provider: "neptun".to_string(),
             alerts_in_ua_token: String::new(),
         }
     }
@@ -180,6 +194,12 @@ impl WidgetConfig {
                 .to_string();
         if !VALID_PROVIDERS.contains(&self.provider.as_str()) {
             self.provider = "ubilling".to_string();
+        }
+        if !VALID_SELECTION_MODES.contains(&self.selection_mode.as_str()) {
+            self.selection_mode = "auto".to_string();
+        }
+        if !VALID_FALLBACK_PROVIDERS.contains(&self.fallback_provider.as_str()) {
+            self.fallback_provider = "neptun".to_string();
         }
         self.alerts_in_ua_token = self.alerts_in_ua_token.trim().to_string();
     }

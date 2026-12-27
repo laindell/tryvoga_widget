@@ -7,6 +7,7 @@ mod d2d;
 mod map_renderer;
 mod neptun_provider;
 mod provider;
+mod provider_manager;
 mod regions;
 mod taskbar;
 mod theme_sync;
@@ -49,7 +50,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use api::{
-    detect_geolocation, evaluate_region_status, fetch_alerts_for_config, AlertLevel, AlertSnapshot,
+    detect_geolocation, evaluate_region_status, fetch_alerts_managed, AlertLevel, AlertSnapshot,
     GeoResult,
 };
 use config::{
@@ -96,6 +97,12 @@ const MENU_PROVIDER_AIU: usize = 150;
 const MENU_TOKEN_PASTE: usize = 151;
 const MENU_TOKEN_CLEAR: usize = 152;
 const MENU_PROVIDER_NEPTUN: usize = 153;
+const MENU_MODE_AUTO: usize = 154;
+const MENU_MODE_MANUAL: usize = 155;
+const MENU_FALLBACK_UBILLING: usize = 156;
+const MENU_FALLBACK_NEPTUN: usize = 157;
+const MENU_FALLBACK_AIU: usize = 158;
+const MENU_FALLBACK_NONE: usize = 159;
 const MENU_REGION_BASE: usize = 1000;
 const MENU_SOURCE_BASE: usize = 2000;
 
@@ -149,10 +156,11 @@ fn trim_working_set() {
 
 fn create_tray_dot_icon(level: AlertLevel) -> HICON {
     let col: [u8; 3] = match level {
-        AlertLevel::Alert => [0x52, 0x5a, 0xff],   // BGR for #ff5a52 (red)
-        AlertLevel::Warning => [0x4e, 0xc1, 0xf2], // BGR for #f2c14e (yellow)
-        AlertLevel::Nearby => [0xff, 0x7c, 0xb7],  // BGR for #b77cff (amethyst-violet)
-        AlertLevel::Clear => [0x88, 0xc2, 0x56],   // BGR for #56c288 (green)
+        AlertLevel::Alert => [0x52, 0x5a, 0xff],     // BGR for #ff5a52 (red)
+        AlertLevel::Warning => [0x4e, 0xc1, 0xf2],   // BGR for #f2c14e (yellow)
+        AlertLevel::Nearby => [0xff, 0x7c, 0xb7],    // BGR for #b77cff (amethyst-violet)
+        AlertLevel::Uncertain => [0xb6, 0x72, 0xf4], // BGR for #f472b6 (rose-pink)
+        AlertLevel::Clear => [0x88, 0xc2, 0x56],     // BGR for #56c288 (green)
         AlertLevel::NoData | AlertLevel::Error => [0x8b, 0x85, 0x85],
     };
     let mut xor_bits = [0u8; 16 * 16 * 4];
@@ -244,6 +252,7 @@ fn render_pill(app: &mut AppState) {
         AlertLevel::Alert => if en { format!("Alert: {rname}") } else { format!("Тривога: {rname}") },
         AlertLevel::Warning => if en { format!("Yellow level: {rname}") } else { format!("Жовтий рівень: {rname}") },
         AlertLevel::Nearby => if en { format!("Alert nearby: {rname}") } else { format!("Поруч тривога: {rname}") },
+        AlertLevel::Uncertain => if en { format!("Source conflict: {rname}") } else { format!("Конфлікт джерел: {rname}") },
         AlertLevel::Clear => if en { format!("All clear: {rname}") } else { format!("Спокійно: {rname}") },
         AlertLevel::NoData => if en { format!("No data: {rname}") } else { format!("Немає даних: {rname}") },
         AlertLevel::Error => if en { "Alert Widget" } else { "Віджет Тривога" }.to_string(),
@@ -264,6 +273,10 @@ fn render_popup(app: &mut AppState) {
     let provider_resp = app.snapshot.as_ref().and_then(|s| s.provider_response.as_ref());
     let changed = app.snapshot.as_ref().map(|s| &s.changed_at).unwrap_or(&empty_c);
     let fetched = app.snapshot.as_ref().and_then(|s| s.fetched_at);
+    let active_src = app.snapshot.as_ref().map(|s| s.active_source_label.as_str()).unwrap_or("");
+    let used_fb = app.snapshot.as_ref().map(|s| s.used_fallback).unwrap_or(false);
+    let err_note = app.snapshot.as_ref().and_then(|s| s.source_error_note.as_deref());
+    let last_ok = app.snapshot.as_ref().and_then(|s| s.last_success_at);
     app.popup.render(
         &app.d2d,
         app.popup_hwnd,
@@ -275,6 +288,10 @@ fn render_popup(app: &mut AppState) {
         provider_resp,
         changed,
         fetched,
+        active_src,
+        used_fb,
+        err_note,
+        last_ok,
         &app.cfg,
         &app.appearance,
         &app.geo_note,
@@ -294,11 +311,9 @@ fn trigger_fetch(app: &AppState) {
     }
     let tx = app.alert_tx.clone();
     let hwnd_raw = app.pill_hwnd.0 as isize;
-    let provider_key = app.cfg.provider.clone();
-    let source_key = app.cfg.ubilling_source.clone();
-    let aiu_token = app.cfg.effective_alerts_in_ua_token();
+    let cfg_clone = app.cfg.clone();
     thread::spawn(move || {
-        let snap = fetch_alerts_for_config(&provider_key, &source_key, &aiu_token);
+        let snap = fetch_alerts_managed(&cfg_clone);
         let _ = tx.send(snap);
         FETCH_BUSY.store(false, Ordering::SeqCst);
         unsafe {
@@ -489,8 +504,49 @@ fn apply_action_menu(app: &mut AppState, cmd: usize) {
             if app.cfg.provider == "alerts_in_ua" {
                 app.cfg.provider = "ubilling".to_string();
             }
+            if app.cfg.fallback_provider == "alerts_in_ua" {
+                app.cfg.fallback_provider = "neptun".to_string();
+            }
             app.cfg.save();
             app.rate_limit_until = None;
+            trigger_fetch(app);
+            render_all(app);
+        }
+        MENU_MODE_AUTO => {
+            app.cfg.selection_mode = "auto".to_string();
+            app.cfg.save();
+            app.rate_limit_until = None;
+            trigger_fetch(app);
+            render_all(app);
+        }
+        MENU_MODE_MANUAL => {
+            app.cfg.selection_mode = "manual".to_string();
+            app.cfg.save();
+            app.rate_limit_until = None;
+            trigger_fetch(app);
+            render_all(app);
+        }
+        MENU_FALLBACK_UBILLING => {
+            app.cfg.fallback_provider = "ubilling".to_string();
+            app.cfg.save();
+            trigger_fetch(app);
+            render_all(app);
+        }
+        MENU_FALLBACK_NEPTUN => {
+            app.cfg.fallback_provider = "neptun".to_string();
+            app.cfg.save();
+            trigger_fetch(app);
+            render_all(app);
+        }
+        MENU_FALLBACK_AIU => {
+            app.cfg.fallback_provider = "alerts_in_ua".to_string();
+            app.cfg.save();
+            trigger_fetch(app);
+            render_all(app);
+        }
+        MENU_FALLBACK_NONE => {
+            app.cfg.fallback_provider = "none".to_string();
+            app.cfg.save();
             trigger_fetch(app);
             render_all(app);
         }
@@ -533,10 +589,12 @@ fn show_context_menu(owner: HWND) {
             a.cfg.is_en(),
             a.cfg.ubilling_source.clone(),
             a.cfg.provider.clone(),
+            a.cfg.selection_mode.clone(),
+            a.cfg.fallback_provider.clone(),
             a.cfg.effective_alerts_in_ua_token(),
         )
     });
-    let Some((collapsed, theme, autostart, is_v, en, cur_source, cur_provider, cur_tok)) = info else { return };
+    let Some((collapsed, theme, autostart, is_v, en, cur_source, cur_provider, cur_mode, cur_fb, cur_tok)) = info else { return };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let add_item = |m, id, label: &str, checked: bool| {
@@ -591,6 +649,32 @@ fn show_context_menu(owner: HWND) {
                     if en { "Clear Alerts.in.ua token" } else { "Очистити токен Alerts.in.ua" },
                     false,
                 );
+            }
+            let _ = AppendMenuW(src_sub, MF_SEPARATOR, 0, PCWSTR::null());
+            add_item(
+                src_sub,
+                MENU_MODE_AUTO,
+                if en { "Mode: Auto (with fallback)" } else { "Режим: Авто (з резервом)" },
+                cur_mode != "manual",
+            );
+            add_item(
+                src_sub,
+                MENU_MODE_MANUAL,
+                if en { "Mode: Manual (primary only)" } else { "Режим: Ручний (лише основне)" },
+                cur_mode == "manual",
+            );
+            if let Ok(fb_sub) = CreatePopupMenu() {
+                add_item(fb_sub, MENU_FALLBACK_UBILLING, "Ubilling", cur_fb == "ubilling");
+                add_item(fb_sub, MENU_FALLBACK_NEPTUN, "NEPTUN", cur_fb == "neptun");
+                add_item(fb_sub, MENU_FALLBACK_AIU, "Alerts.in.ua", cur_fb == "alerts_in_ua");
+                add_item(
+                    fb_sub,
+                    MENU_FALLBACK_NONE,
+                    if en { "Disabled" } else { "Вимкнено" },
+                    cur_fb == "none",
+                );
+                let fb_w = to_wide_null(if en { "Fallback provider" } else { "Резервне джерело" });
+                let _ = AppendMenuW(src_sub, windows::Win32::UI::WindowsAndMessaging::MF_POPUP, fb_sub.0 as usize, PCWSTR(fb_w.as_ptr()));
             }
             let w = to_wide_null(if en { "Source / Provider" } else { "Джерело / Провайдер" });
             let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_POPUP, src_sub.0 as usize, PCWSTR(w.as_ptr()));
@@ -650,11 +734,13 @@ fn show_source_dropdown(popup_hwnd: HWND, anchor_x_phys: i32, anchor_y_phys: i32
         (
             a.cfg.ubilling_source.clone(),
             a.cfg.provider.clone(),
+            a.cfg.selection_mode.clone(),
+            a.cfg.fallback_provider.clone(),
             a.cfg.effective_alerts_in_ua_token(),
             a.cfg.is_en(),
         )
     });
-    let Some((cur_src, cur_provider, cur_tok, en)) = info else { return };
+    let Some((cur_src, cur_provider, cur_mode, cur_fb, cur_tok, en)) = info else { return };
     let active = UbillingSource::from_key_or_default(&cur_src);
     let is_ub = cur_provider == "ubilling";
     let is_nep = cur_provider == "neptun";
@@ -689,6 +775,34 @@ fn show_source_dropdown(popup_hwnd: HWND, anchor_x_phys: i32, anchor_y_phys: i32
                 if en { "Clear Alerts.in.ua token" } else { "Очистити токен Alerts.in.ua" },
                 false,
             );
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        add_item(
+            MENU_MODE_AUTO,
+            if en { "Mode: Auto (with fallback)" } else { "Режим: Авто (з резервом)" },
+            cur_mode != "manual",
+        );
+        add_item(
+            MENU_MODE_MANUAL,
+            if en { "Mode: Manual (primary only)" } else { "Режим: Ручний (лише основне)" },
+            cur_mode == "manual",
+        );
+        if let Ok(fb_sub) = CreatePopupMenu() {
+            let add_fb = |id, label: &str, checked: bool| {
+                let w = to_wide_null(label);
+                let flags = MF_STRING | if checked { MF_CHECKED } else { MF_STRING };
+                let _ = AppendMenuW(fb_sub, flags, id, PCWSTR(w.as_ptr()));
+            };
+            add_fb(MENU_FALLBACK_UBILLING, "Ubilling", cur_fb == "ubilling");
+            add_fb(MENU_FALLBACK_NEPTUN, "NEPTUN", cur_fb == "neptun");
+            add_fb(MENU_FALLBACK_AIU, "Alerts.in.ua", cur_fb == "alerts_in_ua");
+            add_fb(
+                MENU_FALLBACK_NONE,
+                if en { "Disabled" } else { "Вимкнено" },
+                cur_fb == "none",
+            );
+            let fb_w = to_wide_null(if en { "Fallback provider" } else { "Резервне джерело" });
+            let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_POPUP, fb_sub.0 as usize, PCWSTR(fb_w.as_ptr()));
         }
         let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_LEFTALIGN).0, anchor_x_phys, anchor_y_phys, popup_hwnd, None);
         let _ = DestroyMenu(menu);

@@ -423,7 +423,7 @@ impl PopupState {
     }
 
     fn ensure_wash_bitmap(&mut self, d2d: &D2dContext, level: AlertLevel, w: u32, h: u32, is_light: bool) -> Option<ID2D1Bitmap> {
-        if matches!(level, AlertLevel::Error | AlertLevel::NoData) {
+        if matches!(level, AlertLevel::Error | AlertLevel::NoData | AlertLevel::Uncertain) {
             return None;
         }
         let key = (level, w, h, is_light);
@@ -462,6 +462,10 @@ impl PopupState {
         provider_resp: Option<&ProviderResponse>,
         changed_at: &HashMap<&'static str, String>,
         fetched_at: Option<SimpleDateTime>,
+        active_source_label: &str,
+        used_fallback: bool,
+        source_error_note: Option<&str>,
+        last_success_at: Option<SimpleDateTime>,
         cfg: &WidgetConfig,
         appearance: &TaskbarAppearance,
         geo_note: &str,
@@ -551,6 +555,15 @@ impl PopupState {
                 },
                 if light { Rgba::hex(0x8a5a00, 1.0) } else { Rgba::hex(0xf2c14e, 1.0) },
             ),
+            AlertLevel::Uncertain => (
+                if en { "Source Conflict" } else { "Конфлікт джерел" },
+                if en {
+                    format!("{reg_name}  ·  sources report conflicting statuses")
+                } else {
+                    format!("{reg_name}  ·  джерела дають різні статуси")
+                },
+                if light { Rgba::hex(0xbe185d, 1.0) } else { Rgba::hex(0xf472b6, 1.0) },
+            ),
             AlertLevel::Nearby => {
                 let nb_list: Vec<&str> = status
                     .nearby_regions
@@ -633,16 +646,34 @@ impl PopupState {
                 format!("оновлено {}", dt.format_hhmm())
             };
             d2d.draw_text(&upd_txt, &tf_upd, rectf(468.0, 32.0, 166.0, 14.0), upd_col);
+        } else if let Some(dt) = last_success_at {
+            let upd_txt = if en {
+                format!("last ok {}", dt.format_hhmm())
+            } else {
+                format!("ост. успіх {}", dt.format_hhmm())
+            };
+            d2d.draw_text(&upd_txt, &tf_upd, rectf(468.0, 32.0, 166.0, 14.0), upd_col);
         }
         let chosen_src = UbillingSource::from_key_or_default(&cfg.ubilling_source);
-        let src_hdr_lbl = if cfg.provider == "neptun" {
-            "NEPTUN · neptun.in.ua"
+        let base_src_lbl = if !active_source_label.is_empty() {
+            active_source_label.to_string()
+        } else if cfg.provider == "neptun" {
+            "NEPTUN · neptun.in.ua".to_string()
         } else if cfg.provider == "alerts_in_ua" {
-            "Alerts.in.ua · v2"
+            "Alerts.in.ua · v2".to_string()
         } else {
-            chosen_src.display_label()
+            chosen_src.display_label().to_string()
         };
-        d2d.draw_text(src_hdr_lbl, &tf_src, rectf(468.0, 47.0, 166.0, 13.0), upd_col);
+        let src_hdr_lbl = if used_fallback {
+            if en {
+                format!("{base_src_lbl} · fallback")
+            } else {
+                format!("{base_src_lbl} · резерв")
+            }
+        } else {
+            base_src_lbl
+        };
+        d2d.draw_text(&src_hdr_lbl, &tf_src, rectf(468.0, 47.0, 166.0, 13.0), upd_col);
         if self.hover_hit == PopupHit::Close {
             d2d.fill_rr(lay.close_btn, 6.0, if light { Rgba::u8(0, 0, 0, 22) } else { Rgba::u8(255, 255, 255, 30) });
         }
@@ -704,15 +735,44 @@ impl PopupState {
         let tf_lod = d2d.make_text_format("Segoe UI", 10.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         d2d.draw_text(lod_txt, &tf_lod, lod_r, z_fg);
 
-        // Mandatory NEPTUN attribution badge when NEPTUN is active
-        if cfg.provider == "neptun" {
+        // Mandatory NEPTUN attribution badge when NEPTUN is active (directly or via fallback)
+        let mut left_badge_right = lod_r.right;
+        if cfg.provider == "neptun" || active_source_label.to_ascii_uppercase().contains("NEPTUN") {
             let attr_txt = crate::neptun_provider::NeptunProvider::attribution(en);
             let attr_w = (attr_txt.chars().count() as f32 * 5.8 + 18.0).max(168.0);
-            let attr_r = rectf(lod_r.right + 6.0, lod_r.top, attr_w, 24.0);
+            let attr_r = rectf(left_badge_right + 6.0, lod_r.top, attr_w, 24.0);
             d2d.fill_rr(attr_r, 6.0, z_bg);
             d2d.stroke_rr(attr_r, 6.0, z_bd, 1.0);
             let tf_attr = d2d.make_text_format("Segoe UI", 9.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             d2d.draw_text(attr_txt, &tf_attr, attr_r, z_fg);
+            left_badge_right = attr_r.right;
+        }
+
+        // Compact primary-source error badge when failover is active
+        if used_fallback {
+            if let Some(err_note) = source_error_note.filter(|s| !s.is_empty()) {
+                let short_err: String = if err_note.chars().count() > 28 {
+                    format!("{}…", err_note.chars().take(27).collect::<String>())
+                } else {
+                    err_note.to_string()
+                };
+                let badge_txt = if en {
+                    format!("Fallback: {short_err}")
+                } else {
+                    format!("Резерв: {short_err}")
+                };
+                let bw = (badge_txt.chars().count() as f32 * 5.6 + 16.0).min(lay.zoom_out.left - left_badge_right - 14.0);
+                if bw >= 72.0 {
+                    let br = rectf(left_badge_right + 6.0, lod_r.top, bw, 24.0);
+                    let err_bg = if light { Rgba::u8(254, 242, 242, 232) } else { Rgba::u8(62, 28, 34, 224) };
+                    let err_bd = if light { Rgba::hex(0xbe185d, 0.7) } else { Rgba::hex(0xf472b6, 0.7) };
+                    let err_fg = if light { Rgba::hex(0x9d174d, 1.0) } else { Rgba::hex(0xfbcfe8, 1.0) };
+                    d2d.fill_rr(br, 6.0, err_bg);
+                    d2d.stroke_rr(br, 6.0, err_bd, 1.0);
+                    let tf_eb = d2d.make_text_format("Segoe UI", 9.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    d2d.draw_text(&badge_txt, &tf_eb, br, err_fg);
+                }
+            }
         }
 
         let draw_zbtn = |r: D2D_RECT_F, hovered: bool| {
@@ -995,6 +1055,9 @@ impl PopupState {
                             TerritoryAlertState::Warning => {
                                 if en { "Yellow alert level" } else { "Жовтий рівень загрози" }.to_string()
                             }
+                            TerritoryAlertState::Uncertain => {
+                                if en { "Conflicting sources" } else { "Конфлікт джерел" }.to_string()
+                            }
                             TerritoryAlertState::Clear => {
                                 if en { "No alert" } else { "Тривоги немає" }.to_string()
                             }
@@ -1024,6 +1087,9 @@ impl PopupState {
                                 }
                                 TerritoryAlertState::Warning => {
                                     if en { "Yellow alert level" } else { "Жовтий рівень загрози" }.to_string()
+                                }
+                                TerritoryAlertState::Uncertain => {
+                                    if en { "Conflicting sources" } else { "Конфлікт джерел" }.to_string()
                                 }
                                 TerritoryAlertState::Clear if rid == status.region_id => {
                                     let nb_a: Vec<&str> = neighbors_of(rid)

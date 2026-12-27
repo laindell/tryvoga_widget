@@ -211,6 +211,7 @@ pub enum TerritoryAlertState {
     Alert,
     Warning,
     PartialAlert,
+    Uncertain,
     Clear,
     NoData,
 }
@@ -221,6 +222,7 @@ impl TerritoryAlertState {
             Self::Alert => TerritoryStatus::Alert,
             Self::Warning => TerritoryStatus::Warning,
             Self::PartialAlert => TerritoryStatus::PartialAlert,
+            Self::Uncertain => TerritoryStatus::Uncertain,
             Self::Clear => TerritoryStatus::Clear,
             Self::NoData => TerritoryStatus::NoData,
         }
@@ -232,6 +234,10 @@ impl TerritoryAlertState {
 
     pub fn is_alert(self) -> bool {
         matches!(self, Self::Alert | Self::PartialAlert)
+    }
+
+    pub fn is_uncertain(self) -> bool {
+        matches!(self, Self::Uncertain)
     }
 
     pub fn is_active_threat(self) -> bool {
@@ -443,6 +449,7 @@ fn parse_unified_state(val: &Value) -> Result<TerritoryAlertState, ProviderError
             "alert" | "active" | "red" => Ok(TerritoryAlertState::Alert),
             "warning" | "yellow" => Ok(TerritoryAlertState::Warning),
             "partial_alert" | "partial" => Ok(TerritoryAlertState::PartialAlert),
+            "uncertain" | "conflict" => Ok(TerritoryAlertState::Uncertain),
             "clear" | "calm" | "none" => Ok(TerritoryAlertState::Clear),
             "no_data" | "nodata" | "unknown" => Ok(TerritoryAlertState::NoData),
             other => Err(ProviderError::InvalidFormat {

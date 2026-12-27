@@ -60,6 +60,9 @@ impl PillRenderer {
             AlertLevel::Warning => {
                 if is_light { Rgba::hex(0x8a5a00, 1.0) } else { Rgba::hex(0xf2c14e, 1.0) }
             }
+            AlertLevel::Uncertain => {
+                if is_light { Rgba::hex(0xbe185d, 1.0) } else { Rgba::hex(0xf472b6, 1.0) }
+            }
             AlertLevel::Clear => {
                 if is_light { Rgba::hex(0x137333, 1.0) } else { Rgba::hex(0x56c288, 1.0) }
             }
@@ -100,6 +103,9 @@ impl PillRenderer {
             AlertLevel::Warning => {
                 if is_light { Rgba::hex(0x8a5a00, 1.0) } else { Rgba::hex(0xf5c451, 1.0) }
             }
+            AlertLevel::Uncertain => {
+                if is_light { Rgba::hex(0xbe185d, 1.0) } else { Rgba::hex(0xf472b6, 1.0) }
+            }
             _ => {
                 if is_light { Rgba::hex(0x525252, 1.0) } else { Rgba::hex(0xb0b5bd, 1.0) }
             }
@@ -131,11 +137,12 @@ impl PillRenderer {
                 }
                 AlertLevel::Nearby => if en { "Nearby" } else { "Поруч" }.to_string(),
                 AlertLevel::Warning => if en { "Yellow" } else { "Жовтий" }.to_string(),
+                AlertLevel::Uncertain => if en { "Mixed" } else { "Спірно" }.to_string(),
                 AlertLevel::Clear => if en { "Clear" } else { "Тихо" }.to_string(),
                 AlertLevel::NoData => if en { "N/A" } else { "Н/Д" }.to_string(),
                 AlertLevel::Error => "...".to_string(),
             };
-            let sw = if matches!(status.level, AlertLevel::Alert | AlertLevel::Warning | AlertLevel::Nearby) { DWRITE_FONT_WEIGHT_MEDIUM } else { DWRITE_FONT_WEIGHT_NORMAL };
+            let sw = if matches!(status.level, AlertLevel::Alert | AlertLevel::Warning | AlertLevel::Nearby | AlertLevel::Uncertain) { DWRITE_FONT_WEIGHT_MEDIUM } else { DWRITE_FONT_WEIGHT_NORMAL };
             let sf = d2d.make_text_format("Segoe UI", 9.5, sw, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             d2d.draw_text(&st_txt, &sf, rectf(r.left + 2.0, ty + 14.0, (r.right - r.left) - 4.0, 13.0), fg_sub);
 
@@ -186,6 +193,11 @@ impl PillRenderer {
                 let sub = if en { "Yellow alert" } else { "Жовтий рівень" }.to_string();
                 (top, sub)
             }
+            AlertLevel::Uncertain => {
+                let top = if en { format!("{region_short} · conflict") } else { format!("{region_short} · конфлікт") };
+                let sub = if en { "Sources disagree" } else { "Джерела розходяться" }.to_string();
+                (top, sub)
+            }
             AlertLevel::Clear => {
                 let top = if en { format!("{region_short} · clear") } else { format!("{region_short} · тихо") };
                 let sub = fetched_at.map(|d| d.format_hhmm()).unwrap_or_else(|| if en { "Calm" } else { "Спокійно" }.to_string());
@@ -202,7 +214,7 @@ impl PillRenderer {
         let tf = d2d.make_text_format("Segoe UI", if compact { 10.5 } else { 11.5 }, DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         d2d.draw_text(&top_text, &tf, rectf(tx, cy - if compact { 12.0 } else { 14.0 }, tw, if compact { 13.0 } else { 15.0 }), fg_pri);
 
-        let sw = if matches!(status.level, AlertLevel::Alert | AlertLevel::Nearby) { DWRITE_FONT_WEIGHT_MEDIUM } else { DWRITE_FONT_WEIGHT_NORMAL };
+        let sw = if matches!(status.level, AlertLevel::Alert | AlertLevel::Nearby | AlertLevel::Uncertain) { DWRITE_FONT_WEIGHT_MEDIUM } else { DWRITE_FONT_WEIGHT_NORMAL };
         let sf = d2d.make_text_format("Segoe UI", if compact { 9.0 } else { 10.0 }, sw, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         d2d.draw_text(&sub_text, &sf, rectf(tx, cy + if compact { 0.0 } else { 1.0 }, tw, if compact { 11.0 } else { 13.0 }), fg_sub);
 
