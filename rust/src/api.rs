@@ -12,10 +12,10 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::config::{log_warn, to_wide_null};
 use crate::provider::{
-    parse_and_validate_json_payload, AlertProvider, FetchOptions, ProviderResponse,
-    ProviderSourceInfo, TerritoryAlertState, UbillingProvider,
+    AlertProvider, FetchOptions, ProviderResponse, ProviderSourceInfo, TerritoryAlertState,
 };
 use crate::regions::{neighbors_of, normalize_region_name, region_by_id, resolve_region_by_coords, REGIONS};
+use crate::ubilling_provider::{parse_ubilling_response, UbillingProvider, UbillingSource};
 
 const USER_AGENT: &str = "TryvogaWidget/2.0-rs (+https://ubilling.net.ua/aerialalerts/)";
 
@@ -246,8 +246,14 @@ impl RegionStatus {
 }
 
 pub fn parse_ubilling_payload(raw_json: &str) -> AlertSnapshot {
-    let source = UbillingProvider::new().source_info();
-    match parse_and_validate_json_payload(raw_json, source, 0, FetchOptions::default()) {
+    let provider = UbillingProvider::new();
+    match parse_ubilling_response(
+        raw_json,
+        UbillingSource::Default,
+        provider.source_info(),
+        0,
+        FetchOptions::default(),
+    ) {
         Ok(resp) => AlertSnapshot::from_provider_response(resp),
         Err(e) => AlertSnapshot::error(e.user_message(false)),
     }
@@ -402,18 +408,26 @@ fn winhttp_get(host: &str, path: &str, https: bool, timeout_ms: i32) -> Result<S
     }
 }
 
-pub fn fetch_alerts() -> AlertSnapshot {
-    let provider = UbillingProvider::new();
+pub fn fetch_alerts_with_provider(provider: &dyn AlertProvider) -> AlertSnapshot {
     match provider.fetch_statuses(FetchOptions::default()) {
         Ok(resp) => AlertSnapshot::from_provider_response(resp),
         Err(err) => {
-            log_warn(&format!("Provider fetch failed: {err}"));
+            log_warn(&format!("Provider ({}) fetch failed: {err}", provider.source_info().id));
             let mut snap = AlertSnapshot::error(err.user_message(false));
             snap.rate_limit_retry_after_sec = err.retry_after_sec();
             snap.source_info = Some(provider.source_info());
             snap
         }
     }
+}
+
+pub fn fetch_alerts_for_source(source_key: &str) -> AlertSnapshot {
+    let provider = UbillingProvider::from_source_key(source_key);
+    fetch_alerts_with_provider(&provider)
+}
+
+pub fn fetch_alerts() -> AlertSnapshot {
+    fetch_alerts_for_source("default")
 }
 
 #[derive(Debug, Clone)]

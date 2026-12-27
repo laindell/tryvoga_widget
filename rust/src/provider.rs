@@ -11,25 +11,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use serde_json::Value;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::GetLastError;
-use windows::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-};
 
 use crate::api::{parse_changed_timestamp, SimpleDateTime};
-use crate::config::{log_warn, to_wide_null};
-use crate::map_renderer::{katottg_for_widget_id, AdminLevel, TerritoryStatus};
+use crate::map_renderer::{AdminLevel, TerritoryStatus};
 use crate::regions::{neighbors_of, normalize_region_name, region_by_id, REGIONS};
-
-const USER_AGENT: &str = "TryvogaWidget/2.0-rs (+https://ubilling.net.ua/aerialalerts/)";
-const UBILLING_PRIMARY_PATH: &str = "/aerialalerts/";
-const UBILLING_FALLBACK_PATH: &str = "/aerialalerts/?source=aiu";
-const WINHTTP_ERROR_TIMEOUT: u32 = 12002;
-const WINHTTP_QUERY_RETRY_AFTER: u32 = 46;
+use crate::ubilling_provider::parse_ubilling_states_map;
 
 // ============================================================================
 // Source metadata & request options
@@ -293,7 +279,7 @@ impl ProviderResponse {
         }
         // Explicitly mark absent oblasts as NoData so map layers never default to Clear
         for info in REGIONS {
-            if let Some(oid) = katottg_for_widget_id(info.id) {
+            if let Some(oid) = crate::map_renderer::katottg_for_widget_id(info.id) {
                 out.entry(oid.to_string()).or_insert(TerritoryStatus::NoData);
             }
         }
@@ -358,7 +344,7 @@ pub fn verify_provider_contract(
 // Strict JSON parsing & format validation (unified + ubilling schemas)
 // ============================================================================
 
-fn validate_optional_timestamp(raw: Option<&Value>, field: &str) -> Result<Option<String>, ProviderError> {
+pub(crate) fn validate_optional_timestamp(raw: Option<&Value>, field: &str) -> Result<Option<String>, ProviderError> {
     match raw {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => {
@@ -525,96 +511,6 @@ fn parse_unified_territories(
     Ok(resp)
 }
 
-fn parse_ubilling_states(
-    root: &serde_json::Map<String, Value>,
-    states: &serde_json::Map<String, Value>,
-    source: ProviderSourceInfo,
-    latency_ms: u64,
-) -> Result<ProviderResponse, ProviderError> {
-    if states.is_empty() {
-        return Err(ProviderError::InvalidFormat {
-            reason: "'states' object is empty".to_string(),
-        });
-    }
-    let source_updated_at = validate_optional_timestamp(
-        root.get("last_update").or_else(|| root.get("updated_at")),
-        "last_update",
-    )?;
-    let raw_source_label = root
-        .get("source")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let mut records = HashMap::with_capacity(states.len());
-    let mut by_widget_id = HashMap::with_capacity(states.len());
-    let mut unmapped_keys = Vec::new();
-
-    for (raw_name, params) in states {
-        let obj = params.as_object().ok_or_else(|| ProviderError::InvalidFormat {
-            reason: format!("states['{raw_name}'] must be an object"),
-        })?;
-        let alert_val = obj.get("alertnow").ok_or_else(|| ProviderError::InvalidFormat {
-            reason: format!("states['{raw_name}'] missing 'alertnow' field"),
-        })?;
-        let state = match alert_val {
-            Value::Bool(true) => TerritoryAlertState::Alert,
-            Value::Bool(false) => TerritoryAlertState::Clear,
-            Value::Null => TerritoryAlertState::NoData,
-            _ => {
-                return Err(ProviderError::InvalidFormat {
-                    reason: format!("states['{raw_name}'].alertnow must be bool or null"),
-                });
-            }
-        };
-
-        let changed_val = obj
-            .get("changed")
-            .or_else(|| obj.get("last_change"))
-            .or_else(|| obj.get("lastchange"));
-        let changed_at = validate_optional_timestamp(changed_val, "changed")?;
-
-        let Some(wid) = normalize_region_name(raw_name) else {
-            unmapped_keys.push(raw_name.clone());
-            continue;
-        };
-        let canonical_id = katottg_for_widget_id(wid).unwrap_or(wid).to_string();
-        by_widget_id.insert(wid.to_string(), canonical_id.clone());
-        records.insert(
-            canonical_id.clone(),
-            TerritoryAlertRecord {
-                id: canonical_id,
-                widget_id: Some(wid.to_string()),
-                level: AdminLevel::Oblast,
-                state,
-                changed_at,
-                alert_type: if state.is_alert() {
-                    Some("air_raid".to_string())
-                } else {
-                    None
-                },
-                raw_name: Some(raw_name.clone()),
-            },
-        );
-    }
-
-    // NOTE: Missing oblasts are intentionally NOT inserted as Clear!
-    let resp = ProviderResponse {
-        source,
-        timing: ResponseTiming {
-            fetched_at: SimpleDateTime::now_local(),
-            source_updated_at,
-            latency_ms,
-        },
-        records,
-        by_widget_id,
-        unmapped_keys,
-        raw_source_label,
-    };
-    validate_provider_response(&resp)?;
-    Ok(resp)
-}
-
 pub fn parse_and_validate_json_payload(
     raw_json: &str,
     source: ProviderSourceInfo,
@@ -647,266 +543,12 @@ pub fn parse_and_validate_json_payload(
         let states = states_val.as_object().ok_or_else(|| ProviderError::InvalidFormat {
             reason: "'states' must be an object".to_string(),
         })?;
-        return parse_ubilling_states(root, states, source, latency_ms);
+        return parse_ubilling_states_map(root, states, source, latency_ms);
     }
 
     Err(ProviderError::InvalidFormat {
         reason: "missing 'territories' or 'states' root field".to_string(),
     })
-}
-
-// ============================================================================
-// Live WinHTTP provider: ubilling.net.ua
-// ============================================================================
-
-fn map_winhttp_err(err_code: u32, timeout_ms: u32, stage: &str) -> ProviderError {
-    if err_code == WINHTTP_ERROR_TIMEOUT {
-        ProviderError::Timeout {
-            timeout_ms,
-            stage: stage.to_string(),
-        }
-    } else {
-        ProviderError::Network {
-            message: format!("{stage} failed (WinHTTP {err_code})"),
-        }
-    }
-}
-
-fn query_header_string(req: *mut std::ffi::c_void, query: u32) -> Option<String> {
-    unsafe {
-        let mut size = 0u32;
-        let _ = WinHttpQueryHeaders(req, query, PCWSTR::null(), None, &mut size, std::ptr::null_mut());
-        if size == 0 {
-            return None;
-        }
-        let mut buf = vec![0u16; (size as usize / 2) + 1];
-        if WinHttpQueryHeaders(
-            req,
-            query,
-            PCWSTR::null(),
-            Some(buf.as_mut_ptr() as *mut _),
-            &mut size,
-            std::ptr::null_mut(),
-        )
-        .is_err()
-        {
-            return None;
-        }
-        let len = (size as usize / 2).min(buf.len());
-        let end = buf[..len].iter().position(|&c| c == 0).unwrap_or(len);
-        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
-        if s.is_empty() { None } else { Some(s) }
-    }
-}
-
-fn winhttp_get_provider(
-    host: &str,
-    path: &str,
-    https: bool,
-    options: FetchOptions,
-) -> Result<(String, u64), ProviderError> {
-    let start = Instant::now();
-    let ua = to_wide_null(USER_AGENT);
-    let host_w = to_wide_null(host);
-    let path_w = to_wide_null(path);
-    let verb_w = to_wide_null("GET");
-    let accept_hdr = to_wide_null("Accept: application/json\r\n");
-
-    let connect_ms = options.connect_timeout_ms.max(500) as i32;
-    let req_ms = options.request_timeout_ms.max(500) as i32;
-
-    unsafe {
-        let session = WinHttpOpen(
-            PCWSTR(ua.as_ptr()),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if session.is_null() {
-            return Err(ProviderError::Network {
-                message: "WinHttpOpen failed".to_string(),
-            });
-        }
-        let _ = WinHttpSetTimeouts(session, connect_ms, connect_ms, req_ms, req_ms);
-        let port = if https { 443u16 } else { 80u16 };
-        let conn = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), port, 0);
-        if conn.is_null() {
-            let code = GetLastError().0;
-            let _ = WinHttpCloseHandle(session);
-            return Err(map_winhttp_err(code, options.connect_timeout_ms, "connect"));
-        }
-        let flags = if https {
-            WINHTTP_FLAG_SECURE
-        } else {
-            WINHTTP_OPEN_REQUEST_FLAGS(0)
-        };
-        let req = WinHttpOpenRequest(
-            conn,
-            PCWSTR(verb_w.as_ptr()),
-            PCWSTR(path_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            flags,
-        );
-        if req.is_null() {
-            let code = GetLastError().0;
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
-            return Err(map_winhttp_err(code, options.connect_timeout_ms, "open_request"));
-        }
-
-        if WinHttpSendRequest(req, Some(&accept_hdr[..accept_hdr.len() - 1]), None, 0, 0, 0).is_err() {
-            let code = GetLastError().0;
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
-            return Err(map_winhttp_err(code, options.request_timeout_ms, "send"));
-        }
-        if WinHttpReceiveResponse(req, std::ptr::null_mut()).is_err() {
-            let code = GetLastError().0;
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
-            return Err(map_winhttp_err(code, options.request_timeout_ms, "receive"));
-        }
-
-        let mut status_code = 0u32;
-        let mut status_sz = std::mem::size_of::<u32>() as u32;
-        let _ = WinHttpQueryHeaders(
-            req,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some(&mut status_code as *mut u32 as *mut _),
-            &mut status_sz,
-            std::ptr::null_mut(),
-        );
-
-        if status_code == 429 {
-            let retry_after_sec =
-                query_header_string(req, WINHTTP_QUERY_RETRY_AFTER).and_then(|s| parse_retry_after_header(&s));
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
-            return Err(ProviderError::RateLimited {
-                retry_after_sec,
-                message: "HTTP 429 Too Many Requests".to_string(),
-            });
-        }
-        if status_code != 200 {
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
-            return Err(ProviderError::HttpStatus {
-                status_code: status_code as u16,
-                message: format!("Unexpected HTTP status {status_code}"),
-            });
-        }
-
-        let mut out = Vec::with_capacity(4096);
-        loop {
-            let mut avail = 0u32;
-            if WinHttpQueryDataAvailable(req, &mut avail).is_err() {
-                let code = GetLastError().0;
-                let _ = WinHttpCloseHandle(req);
-                let _ = WinHttpCloseHandle(conn);
-                let _ = WinHttpCloseHandle(session);
-                return Err(map_winhttp_err(code, options.request_timeout_ms, "read_avail"));
-            }
-            if avail == 0 {
-                break;
-            }
-            if out.len().saturating_add(avail as usize) > options.max_payload_bytes {
-                let _ = WinHttpCloseHandle(req);
-                let _ = WinHttpCloseHandle(conn);
-                let _ = WinHttpCloseHandle(session);
-                return Err(ProviderError::InvalidFormat {
-                    reason: format!("response exceeds max_payload_bytes {}", options.max_payload_bytes),
-                });
-            }
-            let mut chunk = vec![0u8; avail as usize];
-            let mut read = 0u32;
-            if WinHttpReadData(req, chunk.as_mut_ptr() as *mut _, avail, &mut read).is_err() {
-                let code = GetLastError().0;
-                let _ = WinHttpCloseHandle(req);
-                let _ = WinHttpCloseHandle(conn);
-                let _ = WinHttpCloseHandle(session);
-                return Err(map_winhttp_err(code, options.request_timeout_ms, "read"));
-            }
-            if read == 0 {
-                break;
-            }
-            out.extend_from_slice(&chunk[..read as usize]);
-        }
-
-        let _ = WinHttpCloseHandle(req);
-        let _ = WinHttpCloseHandle(conn);
-        let _ = WinHttpCloseHandle(session);
-
-        let body = String::from_utf8(out).map_err(|_| ProviderError::InvalidFormat {
-            reason: "response body is not valid UTF-8".to_string(),
-        })?;
-        Ok((body, start.elapsed().as_millis() as u64))
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct UbillingProvider;
-
-impl UbillingProvider {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-impl AlertProvider for UbillingProvider {
-    fn source_info(&self) -> ProviderSourceInfo {
-        ProviderSourceInfo {
-            id: "ubilling".to_string(),
-            display_name: "Ubilling Aerial Alerts".to_string(),
-            base_url: Some("https://ubilling.net.ua/aerialalerts/".to_string()),
-            max_granularity: ProviderGranularity::Oblast,
-            requires_auth: false,
-            min_poll_interval_sec: 15,
-            attribution: "ubilling.net.ua / Vadym Klymenko API".to_string(),
-        }
-    }
-
-    fn fetch_statuses(&self, options: FetchOptions) -> Result<ProviderResponse, ProviderError> {
-        let info = self.source_info();
-        let mut last_err = None;
-        for path in [UBILLING_PRIMARY_PATH, UBILLING_FALLBACK_PATH] {
-            match winhttp_get_provider("ubilling.net.ua", path, true, options) {
-                Ok((body, latency_ms)) => {
-                    match parse_and_validate_json_payload(&body, info.clone(), latency_ms, options) {
-                        Ok(resp) => {
-                            if !resp.unmapped_keys.is_empty() {
-                                log_warn(&format!("Unmapped API keys: {:?}", resp.unmapped_keys));
-                            }
-                            return Ok(resp);
-                        }
-                        Err(e) => {
-                            log_warn(&format!("Invalid payload from {path}: {e}"));
-                            last_err = Some(e);
-                        }
-                    }
-                }
-                Err(err @ ProviderError::RateLimited { .. }) => {
-                    log_warn(&format!("Rate limited by {path}: {err}"));
-                    // Never hammer fallback endpoint on HTTP 429
-                    return Err(err);
-                }
-                Err(e) => {
-                    log_warn(&format!("Alert fetch failed for {path}: {e}"));
-                    last_err = Some(e);
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| ProviderError::Network {
-            message: "No data received".to_string(),
-        }))
-    }
 }
 
 // ============================================================================

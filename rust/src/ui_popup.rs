@@ -29,6 +29,7 @@ use crate::provider::{ProviderResponse, TerritoryAlertState};
 use crate::regions::{country_display, neighbors_of, region_by_id};
 use crate::taskbar::LogRect;
 use crate::theme_sync::{resolve_popup_surface, PopupSurface, Rgba, TaskbarAppearance};
+use crate::ubilling_provider::UbillingSource;
 use crate::wash::{generate_wash_bgra, wash_grid_size};
 
 pub const POPUP_WIDTH: i32 = 690;
@@ -45,6 +46,7 @@ pub enum PopupHit {
     ZoomReset,
     SettingsToggle,
     RegionCombo,
+    SourceCombo,
     AutoGeo,
     Refresh,
     ThemeAuto,
@@ -77,6 +79,7 @@ pub struct PopupLayout {
     pub settings_btn: D2D_RECT_F,
     pub drawer_rect: D2D_RECT_F,
     pub region_combo: D2D_RECT_F,
+    pub source_combo: D2D_RECT_F,
     pub auto_geo: D2D_RECT_F,
     pub refresh: D2D_RECT_F,
     pub theme_btns: [(PopupHit, &'static str, D2D_RECT_F); 4],
@@ -117,11 +120,12 @@ impl PopupLayout {
         let dx = drawer_rect.left + 12.0;
         let dw = drawer_rect.right - drawer_rect.left - 24.0;
 
-        // Row 0: Region dropdown + Auto-geo + Refresh
+        // Row 0: Region dropdown + Ubilling source dropdown + Auto-geo + Refresh
         let r0y = drawer_y + 10.0;
         let refresh = rectf(dx + dw - 30.0, r0y, 30.0, 30.0);
         let auto_geo = rectf(refresh.left - 8.0 - 92.0, r0y, 92.0, 30.0);
-        let region_combo = rectf(dx, r0y, auto_geo.left - 8.0 - dx, 30.0);
+        let source_combo = rectf(auto_geo.left - 8.0 - 140.0, r0y, 140.0, 30.0);
+        let region_combo = rectf(dx, r0y, source_combo.left - 8.0 - dx, 30.0);
 
         // Row 1: Вікно + 4 segmented buttons + detected + Зсув
         let r1y = r0y + 40.0;
@@ -160,6 +164,7 @@ impl PopupLayout {
             settings_btn,
             drawer_rect,
             region_combo,
+            source_combo,
             auto_geo,
             refresh,
             theme_btns: [
@@ -203,6 +208,9 @@ impl PopupLayout {
         if drawer_open {
             if contains(self.region_combo, x, y) {
                 return PopupHit::RegionCombo;
+            }
+            if contains(self.source_combo, x, y) {
+                return PopupHit::SourceCombo;
             }
             if contains(self.auto_geo, x, y) {
                 return PopupHit::AutoGeo;
@@ -597,16 +605,17 @@ impl PopupState {
         let tf_sub = d2d.make_text_format("Segoe UI", 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         let tf_cnt = d2d.make_text_format("Cascadia Mono", 12.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         let tf_upd = d2d.make_text_format("Cascadia Mono", 10.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_src = d2d.make_text_format("Cascadia Mono", 9.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        d2d.draw_text(title, &tf_title, rectf(20.0, 16.0, 460.0, 24.0), title_col);
-        d2d.draw_text(&subtitle, &tf_sub, rectf(20.0, 41.0, 480.0, 18.0), sub_col);
+        d2d.draw_text(title, &tf_title, rectf(20.0, 16.0, 444.0, 24.0), title_col);
+        d2d.draw_text(&subtitle, &tf_sub, rectf(20.0, 41.0, 444.0, 18.0), sub_col);
         if status.level != AlertLevel::Error {
             let cnt_txt = if en {
                 format!("{} / 27 reg.", status.total_active)
             } else {
                 format!("{} / 27 обл.", status.total_active)
             };
-            d2d.draw_text(&cnt_txt, &tf_cnt, rectf(490.0, 21.0, 144.0, 18.0), accent);
+            d2d.draw_text(&cnt_txt, &tf_cnt, rectf(468.0, 15.0, 166.0, 16.0), accent);
         }
         if let Some(dt) = fetched_at {
             let upd_txt = if en {
@@ -614,8 +623,10 @@ impl PopupState {
             } else {
                 format!("оновлено {}", dt.format_hhmm())
             };
-            d2d.draw_text(&upd_txt, &tf_upd, rectf(490.0, 39.0, 144.0, 14.0), upd_col);
+            d2d.draw_text(&upd_txt, &tf_upd, rectf(468.0, 32.0, 166.0, 14.0), upd_col);
         }
+        let chosen_src = UbillingSource::from_key_or_default(&cfg.ubilling_source);
+        d2d.draw_text(chosen_src.display_label(), &tf_src, rectf(468.0, 47.0, 166.0, 13.0), upd_col);
         if self.hover_hit == PopupHit::Close {
             d2d.fill_rr(lay.close_btn, 6.0, if light { Rgba::u8(0, 0, 0, 22) } else { Rgba::u8(255, 255, 255, 30) });
         }
@@ -771,6 +782,13 @@ impl PopupState {
             let tf_cb = d2d.make_text_format("Segoe UI", 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             d2d.draw_text(reg_name, &tf_cb, rectf(lay.region_combo.left + 12.0, lay.region_combo.top, (lay.region_combo.right - lay.region_combo.left) - 34.0, 30.0), title_col);
             d2d.draw_chevron_down(lay.region_combo.right - 16.0, lay.region_combo.top + 15.0, 11.0, ico_col, 1.5);
+
+            // Ubilling source variant dropdown button
+            d2d.fill_rr(lay.source_combo, 8.0, if self.hover_hit == PopupHit::SourceCombo { surf.ctrl_hover } else { surf.ctrl_bg });
+            d2d.stroke_rr(lay.source_combo, 8.0, surf.ctrl_border, 1.0);
+            let src_btn_txt = format!("source: {}", chosen_src.key());
+            d2d.draw_text(&src_btn_txt, &tf_seg, rectf(lay.source_combo.left + 6.0, lay.source_combo.top, (lay.source_combo.right - lay.source_combo.left) - 24.0, 30.0), title_col);
+            d2d.draw_chevron_down(lay.source_combo.right - 14.0, lay.source_combo.top + 15.0, 11.0, ico_col, 1.5);
 
             // Auto-geo button
             let geo_bg = if cfg.auto_geo {

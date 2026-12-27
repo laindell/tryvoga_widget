@@ -8,6 +8,7 @@ mod provider;
 mod regions;
 mod taskbar;
 mod theme_sync;
+mod ubilling_provider;
 mod ui_pill;
 mod ui_popup;
 mod wash;
@@ -46,7 +47,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use api::{
-    detect_geolocation, evaluate_region_status, fetch_alerts, AlertLevel, AlertSnapshot, GeoResult,
+    detect_geolocation, evaluate_region_status, fetch_alerts_for_source, AlertLevel, AlertSnapshot,
+    GeoResult,
 };
 use config::{is_autostart_enabled, log_info, log_warn, set_autostart, to_wide_null, WidgetConfig};
 use d2d::D2dContext;
@@ -57,6 +59,7 @@ use taskbar::{
     ensure_topmost, get_pill_sample_point_phys, is_fullscreen_app_active, TaskbarLayout,
 };
 use theme_sync::{detect_taskbar_appearance, TaskbarAppearance};
+use ubilling_provider::UbillingSource;
 use ui_pill::PillRenderer;
 use ui_popup::{PopupHit, PopupLayout, PopupState, POPUP_WIDTH};
 
@@ -85,6 +88,7 @@ const MENU_LANG_UK: usize = 135;
 const MENU_LANG_EN: usize = 136;
 const MENU_QUIT: usize = 140;
 const MENU_REGION_BASE: usize = 1000;
+const MENU_SOURCE_BASE: usize = 2000;
 
 static FETCH_BUSY: AtomicBool = AtomicBool::new(false);
 static GEO_BUSY: AtomicBool = AtomicBool::new(false);
@@ -279,8 +283,9 @@ fn trigger_fetch(app: &AppState) {
     }
     let tx = app.alert_tx.clone();
     let hwnd_raw = app.pill_hwnd.0 as isize;
+    let source_key = app.cfg.ubilling_source.clone();
     thread::spawn(move || {
-        let snap = fetch_alerts();
+        let snap = fetch_alerts_for_source(&source_key);
         let _ = tx.send(snap);
         FETCH_BUSY.store(false, Ordering::SeqCst);
         unsafe {
@@ -444,6 +449,16 @@ fn apply_action_menu(app: &mut AppState, cmd: usize) {
         MENU_LANG_UK => { app.cfg.language = "uk".into(); app.cfg.save(); render_all(app); }
         MENU_LANG_EN => { app.cfg.language = "en".into(); app.cfg.save(); render_all(app); }
         MENU_QUIT => {}
+        c if c >= MENU_SOURCE_BASE => {
+            let idx = c - MENU_SOURCE_BASE;
+            if let Some(&src) = UbillingSource::ALL.get(idx) {
+                app.cfg.ubilling_source = src.key().to_string();
+                app.cfg.save();
+                app.rate_limit_until = None;
+                trigger_fetch(app);
+                render_all(app);
+            }
+        }
         c if c >= MENU_REGION_BASE => {
             let idx = c - MENU_REGION_BASE;
             let regs = sorted_regions_for_ui_lang(app.cfg.is_en());
@@ -463,9 +478,16 @@ fn apply_action_menu(app: &mut AppState, cmd: usize) {
 fn show_context_menu(owner: HWND) {
     let info = with_app(|a| {
         a.menu_open = true;
-        (a.cfg.collapsed, a.cfg.popup_theme.clone(), a.cfg.autostart, a.layout.is_vertical, a.cfg.is_en())
+        (
+            a.cfg.collapsed,
+            a.cfg.popup_theme.clone(),
+            a.cfg.autostart,
+            a.layout.is_vertical,
+            a.cfg.is_en(),
+            a.cfg.ubilling_source.clone(),
+        )
     });
-    let Some((collapsed, theme, autostart, is_v, en)) = info else { return };
+    let Some((collapsed, theme, autostart, is_v, en, cur_source)) = info else { return };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let add_item = |m, id, label: &str, checked: bool| {
@@ -490,6 +512,14 @@ fn show_context_menu(owner: HWND) {
         add_item(menu, MENU_GEO, if en { "Detect location" } else { "Визначити за геолокацією" }, false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
+        if let Ok(src_sub) = CreatePopupMenu() {
+            let active_src = UbillingSource::from_key_or_default(&cur_source);
+            for (idx, &src) in UbillingSource::ALL.iter().enumerate() {
+                add_item(src_sub, MENU_SOURCE_BASE + idx, src.menu_label(en), src == active_src);
+            }
+            let w = to_wide_null(if en { "Source (Ubilling)" } else { "Джерело (Ubilling)" });
+            let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_POPUP, src_sub.0 as usize, PCWSTR(w.as_ptr()));
+        }
         if let Ok(win_sub) = CreatePopupMenu() {
             add_item(win_sub, MENU_THEME_AUTO, if en { "Auto (match taskbar)" } else { "Авто (під панель)" }, theme == "auto");
             add_item(win_sub, MENU_THEME_TRANS, if en { "Transparent" } else { "Прозоре" }, theme == "transparent");
@@ -535,6 +565,34 @@ fn show_context_menu(owner: HWND) {
         }
         if let Some(ph) = with_app(|a| a.pill_hwnd) {
             ensure_topmost(ph);
+        }
+    }
+}
+
+fn show_source_dropdown(popup_hwnd: HWND, anchor_x_phys: i32, anchor_y_phys: i32) {
+    let info = with_app(|a| {
+        a.menu_open = true;
+        (a.cfg.ubilling_source.clone(), a.cfg.is_en())
+    });
+    let Some((cur_src, en)) = info else { return };
+    let active = UbillingSource::from_key_or_default(&cur_src);
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for (idx, &src) in UbillingSource::ALL.iter().enumerate() {
+            let w = to_wide_null(src.menu_label(en));
+            let flags = MF_STRING | if src == active { MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, MENU_SOURCE_BASE + idx, PCWSTR(w.as_ptr()));
+        }
+        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_LEFTALIGN).0, anchor_x_phys, anchor_y_phys, popup_hwnd, None);
+        let _ = DestroyMenu(menu);
+        with_app(|a| {
+            a.menu_open = false;
+        });
+        if cmd.0 >= MENU_SOURCE_BASE as i32 {
+            apply_action_menu_outside(cmd.0 as usize);
+        }
+        if let Some(ph) = with_app(|a| if a.popup.visible { Some(a.popup_hwnd) } else { None }).flatten() {
+            let _ = SetForegroundWindow(ph);
         }
     }
 }
@@ -884,6 +942,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                 Close,
                 Quit(HWND),
                 RegionDd(i32, i32),
+                SourceDd(i32, i32),
             }
             let out = with_app(|a| {
                 let (x, y) = mouse_xy(lparam, a.layout.dpr);
@@ -905,6 +964,14 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                         ClickOut::RegionDd(
                             r.left + (lay.region_combo.left * a.layout.dpr).round() as i32,
                             r.top + (lay.region_combo.bottom * a.layout.dpr).round() as i32,
+                        )
+                    }
+                    PopupHit::SourceCombo => {
+                        let mut r = windows::Win32::Foundation::RECT::default();
+                        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut r);
+                        ClickOut::SourceDd(
+                            r.left + (lay.source_combo.left * a.layout.dpr).round() as i32,
+                            r.top + (lay.source_combo.bottom * a.layout.dpr).round() as i32,
                         )
                     }
                     PopupHit::AutoGeo => {
@@ -953,6 +1020,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                 ClickOut::Close => request_close_popup(),
                 ClickOut::Quit(ph) => { let _ = DestroyWindow(ph); }
                 ClickOut::RegionDd(ax, ay) => show_region_dropdown(hwnd, ax, ay),
+                ClickOut::SourceDd(ax, ay) => show_source_dropdown(hwnd, ax, ay),
             }
             LRESULT(0)
         }

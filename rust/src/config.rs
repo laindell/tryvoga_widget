@@ -89,6 +89,9 @@ fn default_popup_theme() -> String {
 fn default_language() -> String {
     "uk".to_string()
 }
+fn default_ubilling_source() -> String {
+    "default".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WidgetConfig {
@@ -112,6 +115,8 @@ pub struct WidgetConfig {
     pub collapsed: bool,
     #[serde(default = "default_language")]
     pub language: String,
+    #[serde(default = "default_ubilling_source")]
+    pub ubilling_source: String,
 }
 
 impl Default for WidgetConfig {
@@ -127,6 +132,7 @@ impl Default for WidgetConfig {
             popup_theme: "auto".to_string(),
             collapsed: false,
             language: "uk".to_string(),
+            ubilling_source: "default".to_string(),
         }
     }
 }
@@ -158,6 +164,10 @@ impl WidgetConfig {
         if !VALID_LANGUAGES.contains(&self.language.as_str()) {
             self.language = "uk".to_string();
         }
+        self.ubilling_source =
+            crate::ubilling_provider::UbillingSource::from_key_or_default(&self.ubilling_source)
+                .key()
+                .to_string();
     }
 
     pub fn is_en(&self) -> bool {
