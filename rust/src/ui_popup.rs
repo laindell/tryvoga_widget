@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_ELLIPSE,
+    ID2D1Bitmap, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_BRUSH_PROPERTIES, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
@@ -472,12 +475,41 @@ impl PopupState {
         let outer = rectf(0.8, 0.8, lay.w - 1.6, lay.h - 1.6);
         d2d.fill_rr(outer, 12.0, surf.outer_bg);
 
-        // Diagonal textured brush wash clipped to outer rounded rect
+        // Diagonal textured brush wash clipped cleanly to outer rounded corners
         if let Some(bmp) = wash_bmp {
-            unsafe {
-                d2d.dc_rt.PushAxisAlignedClip(&outer, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                d2d.dc_rt.DrawBitmap(&bmp, Some(&outer), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
-                d2d.dc_rt.PopAxisAlignedClip();
+            let (gw, gh) = self.wash_grid;
+            if gw > 0 && gh > 0 {
+                let bmp_props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                };
+                let brush_props = D2D1_BRUSH_PROPERTIES {
+                    opacity: 1.0,
+                    transform: Matrix3x2 {
+                        M11: (outer.right - outer.left) / gw as f32,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: (outer.bottom - outer.top) / gh as f32,
+                        M31: outer.left,
+                        M32: outer.top,
+                    },
+                };
+                unsafe {
+                    if let Ok(wash_brush) = d2d
+                        .dc_rt
+                        .CreateBitmapBrush(&bmp, Some(&bmp_props), Some(&brush_props))
+                    {
+                        d2d.dc_rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: outer,
+                                radiusX: 12.0,
+                                radiusY: 12.0,
+                            },
+                            &wash_brush,
+                        );
+                    }
+                }
             }
         }
         d2d.stroke_rr(outer, 12.0, surf.outer_border, 1.0);
