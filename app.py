@@ -134,7 +134,10 @@ class TryvogaController(QObject):
         self.last_level: Optional[str] = None
         self.geo_note: str = ""
         self.appearance: TaskbarAppearance = self._detect_appearance()
-        self.layout_info: TaskbarLayout = compute_taskbar_layout(offset=self.config.offset_x)
+        self.layout_info: TaskbarLayout = compute_taskbar_layout(
+            offset=self.config.offset_x,
+            collapsed=self.config.collapsed,
+        )
         self._last_popup_close_ts: float = 0.0
         self._fetch_thread: Optional[QThread] = None
         self._fetch_worker: Optional[FetchWorker] = None
@@ -171,6 +174,11 @@ class TryvogaController(QObject):
         self.theme_timer.timeout.connect(self._sync_appearance_tick)
         self.theme_timer.start()
 
+        self.topmost_timer = QTimer(self)
+        self.topmost_timer.setInterval(350)
+        self.topmost_timer.timeout.connect(self._keep_pill_above_taskbar)
+        self.topmost_timer.start()
+
         # Kick off initial network requests asynchronously
         if self.demo_mode:
             self._render_all()
@@ -184,6 +192,7 @@ class TryvogaController(QObject):
         self.pill.refresh_requested.connect(self.trigger_fetch)
         self.pill.auto_geo_requested.connect(self.trigger_geo)
         self.pill.popup_theme_requested.connect(self.set_popup_theme)
+        self.pill.collapse_toggled.connect(self.set_collapsed)
         self.pill.offset_changed.connect(self.set_offset_x)
         self.pill.nudge_requested.connect(self.nudge_offset)
         self.pill.autostart_toggled.connect(self.set_autostart_enabled)
@@ -193,6 +202,7 @@ class TryvogaController(QObject):
         self.popup.auto_geo_requested.connect(self.trigger_geo)
         self.popup.refresh_requested.connect(self.trigger_fetch)
         self.popup.popup_theme_changed.connect(self.set_popup_theme)
+        self.popup.collapse_toggled.connect(self.set_collapsed)
         self.popup.nudge_requested.connect(self.nudge_offset)
         self.popup.sound_toggled.connect(self.set_sound_enabled)
         self.popup.autostart_toggled.connect(self.set_autostart_enabled)
@@ -232,11 +242,18 @@ class TryvogaController(QObject):
         ):
             self.toggle_popup()
 
+    def _keep_pill_above_taskbar(self) -> None:
+        if self.pill.isVisible():
+            ensure_topmost(int(self.pill.winId()))
+
     def _on_popup_closed(self) -> None:
         self._last_popup_close_ts = time.monotonic()
+        self._keep_pill_above_taskbar()
+        QTimer.singleShot(0, self._keep_pill_above_taskbar)
+        QTimer.singleShot(80, self._keep_pill_above_taskbar)
 
     def _detect_appearance(self) -> TaskbarAppearance:
-        sx, sy, is_vert = get_pill_sample_point_phys(self.config.offset_x)
+        sx, sy, is_vert = get_pill_sample_point_phys(self.config.offset_x, collapsed=self.config.collapsed)
         return detect_taskbar_appearance(sx, sy, is_vertical=is_vert)
 
     def _sync_appearance_tick(self) -> None:
@@ -248,7 +265,7 @@ class TryvogaController(QObject):
             self._render_all()
 
     def _reposition_popup(self) -> None:
-        self.layout_info = compute_taskbar_layout(offset=self.config.offset_x)
+        self.layout_info = compute_taskbar_layout(offset=self.config.offset_x, collapsed=self.config.collapsed)
         pop_rect = compute_popup_geometry(self.layout_info, POPUP_WIDTH, self.popup.height() or POPUP_HEIGHT_BASE)
         self.popup.setGeometry(pop_rect)
 
@@ -269,10 +286,10 @@ class TryvogaController(QObject):
 
     def _reposition_pill(self) -> None:
         old_edge = self.layout_info.edge
-        layout = compute_taskbar_layout(offset=self.config.offset_x)
+        layout = compute_taskbar_layout(offset=self.config.offset_x, collapsed=self.config.collapsed)
         self.layout_info = layout
         pr = layout.pill_rect
-        self.pill.set_layout_mode(layout.is_vertical, pr.width(), pr.height())
+        self.pill.set_layout_mode(layout.is_vertical, pr.width(), pr.height(), collapsed=self.config.collapsed)
         if self.pill.geometry() != pr:
             self.pill.setGeometry(pr)
         if layout.edge != old_edge:
@@ -318,6 +335,7 @@ class TryvogaController(QObject):
             offset_x=self.config.offset_x,
             appearance=self.appearance,
             popup_theme=self.config.popup_theme,
+            collapsed=self.config.collapsed,
         )
         self.popup.update_state(
             status,
@@ -333,6 +351,7 @@ class TryvogaController(QObject):
             autostart=self.config.autostart,
             appearance=self.appearance,
             popup_theme=self.config.popup_theme,
+            collapsed=self.config.collapsed,
         )
 
         self.tray.setIcon(_make_tray_icon(status.level))
@@ -370,6 +389,15 @@ class TryvogaController(QObject):
         self.config.popup_theme = theme
         self.config.save()
         logger.info("Popup theme changed: %s", theme)
+        self._render_all()
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self.config.collapsed = bool(collapsed)
+        self.config.save()
+        logger.info("Collapsed line mode: %s", self.config.collapsed)
+        self._reposition_pill()
+        if self.popup.isVisible():
+            self._reposition_popup()
         self._render_all()
 
     def set_autostart_enabled(self, enabled: bool) -> None:
@@ -432,7 +460,7 @@ class TryvogaController(QObject):
             self.config.auto_geo = True
             self.config.detected_city = res.city or REGION_BY_ID[res.region_id].short_name
             self.config.save()
-            self.geo_note = f"📍 {self.config.detected_city}"
+            self.geo_note = f"Локація: {self.config.detected_city}"
             logger.info("Geolocation resolved: %s (%s via %s)", res.region_id, res.city, res.source)
         else:
             self.geo_note = res.error or "Локацію не знайдено"
@@ -452,6 +480,7 @@ class TryvogaController(QObject):
         self.poll_timer.stop()
         self.position_timer.stop()
         self.theme_timer.stop()
+        self.topmost_timer.stop()
         self.popup.hide()
         self.pill.hide()
         self.tray.hide()

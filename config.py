@@ -58,6 +58,7 @@ class WidgetConfig:
     autostart: bool = False
     detected_city: str = ""
     popup_theme: str = "auto"
+    collapsed: bool = False
 
     @classmethod
     def load(cls) -> "WidgetConfig":
@@ -75,6 +76,7 @@ class WidgetConfig:
             cfg.poll_interval_sec = max(5, min(300, int(cfg.poll_interval_sec)))
             if cfg.popup_theme not in VALID_POPUP_THEMES:
                 cfg.popup_theme = "auto"
+            cfg.collapsed = bool(cfg.collapsed)
             return cfg
         except Exception:
             logging.getLogger(APP_NAME).exception("Failed to load config; using defaults")

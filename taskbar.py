@@ -31,6 +31,8 @@ DESKTOP_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "Worker
 PILL_HORIZ_W = 172
 PILL_HORIZ_H = 36
 PILL_VERT_H = 68
+PILL_COLLAPSED_HORIZ_W = 16
+PILL_COLLAPSED_VERT_H = 16
 
 
 @dataclass(frozen=True)
@@ -126,16 +128,20 @@ def compute_taskbar_layout(
     horiz_h: int = PILL_HORIZ_H,
     vert_h: int = PILL_VERT_H,
     offset: int = 6,
+    collapsed: bool = False,
 ) -> TaskbarLayout:
     """Detect taskbar edge (bottom/top/left/right) and compute exact widget rect inside it."""
+    eff_hw = PILL_COLLAPSED_HORIZ_W if collapsed else horiz_w
+    eff_vh = PILL_COLLAPSED_VERT_H if collapsed else vert_h
+
     screen = QGuiApplication.primaryScreen()
     fallback_sg = screen.geometry() if screen else QRect(0, 0, 1920, 1080)
     fallback_h = 48
     fallback_tray = QRect(fallback_sg.left(), fallback_sg.bottom() - fallback_h + 1, fallback_sg.width(), fallback_h)
     fallback_pill = QRect(
-        fallback_sg.right() - 280 - horiz_w - offset,
+        fallback_sg.right() - 280 - eff_hw - offset,
         fallback_tray.top() + (fallback_h - horiz_h) // 2,
-        horiz_w,
+        eff_hw,
         horiz_h,
     )
     fallback = TaskbarLayout(
@@ -172,7 +178,7 @@ def compute_taskbar_layout(
     if is_vertical:
         edge = "left" if tray_log.center().x() < sg.center().x() else "right"
         pill_w = max(44, min(64, tray_log.width() - 6))
-        pill_h = min(vert_h, max(54, tray_log.height() // 6))
+        pill_h = eff_vh if collapsed else min(eff_vh, max(54, tray_log.height() // 6))
         left_edge = tray_log.left() + (tray_log.width() - pill_w) // 2
         if notify_log is not None and notify_log.top() > tray_log.top() + 120:
             bottom_edge = notify_log.top() - offset
@@ -193,12 +199,12 @@ def compute_taskbar_layout(
         right_edge = notify_log.left() - offset
     else:
         right_edge = tray_log.right() - 240 - offset
-    left_edge = max(sg.left() + 8, min(sg.right() - horiz_w - 4, right_edge - horiz_w))
+    left_edge = max(sg.left() + 8, min(sg.right() - eff_hw - 4, right_edge - eff_hw))
     top_edge = tray_log.top() + (tray_log.height() - eff_h) // 2
     return TaskbarLayout(
         edge=edge,
         is_vertical=False,
-        pill_rect=QRect(left_edge, top_edge, horiz_w, eff_h),
+        pill_rect=QRect(left_edge, top_edge, eff_hw, eff_h),
         tray_rect=tray_log,
         screen_geom=sg,
     )
@@ -309,7 +315,7 @@ def get_tray_debug_info() -> dict:
     }
 
 
-def get_pill_sample_point_phys(offset: int = 6) -> Tuple[Optional[int], Optional[int], bool]:
+def get_pill_sample_point_phys(offset: int = 6, collapsed: bool = False) -> Tuple[Optional[int], Optional[int], bool]:
     """Return physical (x, y, is_vertical) for sampling taskbar RGB just outside our widget."""
     if sys.platform != "win32":
         return None, None, False
@@ -331,10 +337,12 @@ def get_pill_sample_point_phys(offset: int = 6) -> Tuple[Optional[int], Optional
             bottom_phys = notify_phys[1] - off_phys
         else:
             bottom_phys = tray_phys[3] - int(220 * dpr) - off_phys
-        top_phys = bottom_phys - int(round(PILL_VERT_H * dpr))
+        vh = PILL_COLLAPSED_VERT_H if collapsed else PILL_VERT_H
+        top_phys = bottom_phys - int(round(vh * dpr))
         return cx_phys, top_phys, True
 
-    pill_w_phys = int(round(PILL_HORIZ_W * dpr))
+    hw = PILL_COLLAPSED_HORIZ_W if collapsed else PILL_HORIZ_W
+    pill_w_phys = int(round(hw * dpr))
     right_phys = (notify_phys[0] - off_phys) if (notify_phys and notify_phys[0] > tray_phys[0] + int(120 * dpr)) else (tray_phys[2] - int(round(240 * dpr)) - off_phys)
     left_phys = right_phys - pill_w_phys
     cy_phys = (tray_phys[1] + tray_phys[3]) // 2

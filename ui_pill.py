@@ -1,4 +1,4 @@
-"""Concept 1 (Windows 11 Seamless) adaptive taskbar pill (horizontal) / tile (vertical)."""
+"""Windows 11 Seamless taskbar widget: borderless indicator with color-changing line & collapse-to-line mode."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import QMenu, QWidget
 from api import RegionStatus
 from map_renderer import draw_ukraine_map
 from regions import REGION_BY_ID
-from taskbar import PILL_HORIZ_H, PILL_HORIZ_W, apply_no_activate_style
+from taskbar import PILL_HORIZ_H, PILL_HORIZ_W, apply_no_activate_style, ensure_topmost
 from theme_sync import TaskbarAppearance
 
 PILL_WIDTH = PILL_HORIZ_W
@@ -90,6 +90,7 @@ class TaskbarAlertPill(QWidget):
     refresh_requested = pyqtSignal()
     auto_geo_requested = pyqtSignal()
     popup_theme_requested = pyqtSignal(str)
+    collapse_toggled = pyqtSignal(bool)
     offset_changed = pyqtSignal(int)
     nudge_requested = pyqtSignal(int)
     autostart_toggled = pyqtSignal(bool)
@@ -118,6 +119,7 @@ class TaskbarAlertPill(QWidget):
         self._appearance = TaskbarAppearance()
         self._popup_theme: str = "auto"
         self._is_vertical: bool = False
+        self._collapsed: bool = False
 
         self._hovered = False
         self._pulse_phase = 0.0
@@ -136,9 +138,15 @@ class TaskbarAlertPill(QWidget):
         super().showEvent(event)
         apply_no_activate_style(int(self.winId()))
 
-    def set_layout_mode(self, is_vertical: bool, width: int, height: int) -> None:
-        changed = (is_vertical != self._is_vertical) or (self.width() != width) or (self.height() != height)
+    def set_layout_mode(self, is_vertical: bool, width: int, height: int, collapsed: bool = False) -> None:
+        changed = (
+            (is_vertical != self._is_vertical)
+            or (collapsed != self._collapsed)
+            or (self.width() != width)
+            or (self.height() != height)
+        )
         self._is_vertical = is_vertical
+        self._collapsed = collapsed
         if self.width() != width or self.height() != height:
             self.setMinimumSize(width, height)
             self.setMaximumSize(width, height)
@@ -157,6 +165,7 @@ class TaskbarAlertPill(QWidget):
         offset_x: int = 6,
         appearance: Optional[TaskbarAppearance] = None,
         popup_theme: str = "auto",
+        collapsed: Optional[bool] = None,
     ) -> None:
         self._status = status
         self._alerts = dict(alerts)
@@ -167,6 +176,8 @@ class TaskbarAlertPill(QWidget):
         if appearance is not None:
             self._appearance = appearance
         self._popup_theme = popup_theme
+        if collapsed is not None:
+            self._collapsed = collapsed
 
         should_animate = status.level in ("alert", "nearby")
         if should_animate and not self._anim_timer.isActive():
@@ -195,7 +206,7 @@ class TaskbarAlertPill(QWidget):
         if self._demo_mode:
             tip += "\n[Тестовий режим]"
         tip += f"\nПанель: {self._appearance.source_label}"
-        tip += "\nКлік — карта · Shift+перетягування — зсув"
+        tip += "\nЛКМ — карта · СКМ — згорнути/розгорнути · Shift+тягнути — зсув"
         self.setToolTip(tip)
 
     def _on_tick(self) -> None:
@@ -214,6 +225,10 @@ class TaskbarAlertPill(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self.collapse_toggled.emit(not self._collapsed)
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
                 self._dragging = True
@@ -258,6 +273,8 @@ class TaskbarAlertPill(QWidget):
         menu.setStyleSheet(style)
 
         menu.addAction("Відкрити карту тривог").triggered.connect(self.clicked.emit)
+        toggle_lbl = "Розгорнути віджет" if self._collapsed else "Згорнути в лінію"
+        menu.addAction(toggle_lbl).triggered.connect(lambda: self.collapse_toggled.emit(not self._collapsed))
         menu.addAction("Оновити зараз").triggered.connect(self.refresh_requested.emit)
         menu.addAction("Визначити за геолокацією").triggered.connect(self.auto_geo_requested.emit)
         menu.addSeparator()
@@ -294,6 +311,22 @@ class TaskbarAlertPill(QWidget):
         menu.addSeparator()
         menu.addAction("Вийти").triggered.connect(self.quit_requested.emit)
         menu.exec(global_pos)
+        ensure_topmost(int(self.winId()))
+        QTimer.singleShot(50, lambda: ensure_topmost(int(self.winId())))
+
+    def _status_line_color(self, is_light: bool, pulse: float) -> QColor:
+        lvl = self._status.level
+        if lvl == "alert":
+            col = QColor("#c42b1c") if is_light else QColor("#ff5a52")
+            col.setAlpha(int(180 + 75 * pulse))
+            return col
+        if lvl == "nearby":
+            col = QColor("#8a5a00") if is_light else QColor("#f2c14e")
+            col.setAlpha(int(180 + 75 * pulse))
+            return col
+        if lvl == "clear":
+            return QColor("#137333") if is_light else QColor("#56c288")
+        return QColor("#737373") if is_light else QColor("#85858b")
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         p = QPainter(self)
@@ -303,31 +336,30 @@ class TaskbarAlertPill(QWidget):
         lvl = self._status.level
         is_light = self._appearance.is_light
         pulse = 0.5 + 0.5 * math.sin(self._pulse_phase)
+        line_col = self._status_line_color(is_light, pulse)
 
-        fill: Optional[QColor] = None
-        border: Optional[QColor] = None
-        strip_col: Optional[QColor] = None
+        # No colored outline or background fill — only subtle neutral hover wash!
+        if self._hovered:
+            hover_fill = QColor(0, 0, 0, 14) if is_light else QColor(255, 255, 255, 20)
+            _rr(p, rect, 6.0, hover_fill)
 
-        if lvl == "alert":
-            fill = QColor(196, 43, 28, 46 if not self._hovered else 64) if is_light else QColor(239, 68, 68, 54 if not self._hovered else 72)
-            border = QColor(196, 43, 28, 138) if is_light else QColor(255, 123, 114, 138)
-            strip_col = QColor("#c42b1c") if is_light else QColor("#ff7b72")
-            strip_col.setAlpha(int(195 + 60 * pulse))
-        elif lvl == "nearby":
-            fill = QColor(217, 155, 22, 50 if not self._hovered else 68) if is_light else QColor(242, 193, 78, 42 if not self._hovered else 58)
-            border = QColor(154, 103, 0, 130) if is_light else QColor(242, 193, 78, 128)
-            strip_col = QColor("#8a5a00") if is_light else QColor("#f2c14e")
-            strip_col.setAlpha(int(190 + 60 * pulse))
-        elif self._hovered:
-            fill = QColor(0, 0, 0, 16) if is_light else QColor(255, 255, 255, 22)
-            border = QColor(0, 0, 0, 22) if is_light else QColor(255, 255, 255, 24)
-
-        if fill is not None:
-            _rr(p, rect, 6.0, fill, border, 1.0)
+        # Collapsed 1-line mode (no text, no mini-map, just the color-changing line)
+        if self._collapsed:
+            if self._is_vertical:
+                lw = max(16.0, rect.width() - 14.0)
+                lh = 3.5
+                bar_r = QRectF(rect.center().x() - lw / 2.0, rect.center().y() - lh / 2.0, lw, lh)
+            else:
+                lw = 3.5
+                lh = max(12.0, rect.height() - 10.0)
+                bar_r = QRectF(rect.center().x() - lw / 2.0, rect.center().y() - lh / 2.0, lw, lh)
+            _rr(p, bar_r, 1.75, line_col)
+            p.end()
+            return
 
         fg_pri = QColor("#171717") if is_light else QColor("#f3f3f3")
         if lvl == "alert":
-            fg_sub = QColor("#c42b1c") if is_light else QColor("#ff8e86")
+            fg_sub = QColor("#c42b1c") if is_light else QColor("#ff7b72")
         elif lvl == "nearby":
             fg_sub = QColor("#8a5a00") if is_light else QColor("#f5c451")
         else:
@@ -337,12 +369,11 @@ class TaskbarAlertPill(QWidget):
         region_short = info.short_name if info else "Україна"
 
         if self._is_vertical:
-            # Compact vertical tile docked cleanly inside left/right taskbar
-            if strip_col is not None:
-                _rr(p, QRectF(rect.left() + 8.0, rect.top() + 1.0, rect.width() - 16.0, 2.6), 1.3, strip_col)
+            # Borderless vertical tile: top color-changing line + mini map + short label
+            _rr(p, QRectF(rect.left() + 10.0, rect.top() + 2.0, rect.width() - 20.0, 2.8), 1.4, line_col)
 
             map_h = max(20.0, min(28.0, rect.height() * 0.42))
-            map_rect = QRectF(rect.left() + 4.0, rect.top() + 5.0, rect.width() - 8.0, map_h)
+            map_rect = QRectF(rect.left() + 4.0, rect.top() + 7.0, rect.width() - 8.0, map_h)
             draw_ukraine_map(
                 p,
                 map_rect,
@@ -358,7 +389,7 @@ class TaskbarAlertPill(QWidget):
             fm_t = QFontMetrics(tf)
             elided_reg = fm_t.elidedText(region_short, Qt.TextElideMode.ElideRight, int(rect.width() - 4))
             p.setPen(fg_pri)
-            ty = map_rect.bottom() + 2.0
+            ty = map_rect.bottom() + 1.0
             p.drawText(QRectF(rect.left() + 2.0, ty, rect.width() - 4.0, 14.0), Qt.AlignmentFlag.AlignCenter, elided_reg)
 
             if lvl == "alert":
@@ -379,13 +410,12 @@ class TaskbarAlertPill(QWidget):
             p.end()
             return
 
-        # Horizontal pill (bottom/top taskbar — adapts cleanly to both 32px compact & 48px standard taskbars!)
-        if strip_col is not None:
-            _rr(p, QRectF(rect.left() + 1.0, rect.top() + 6.0, 2.8, rect.height() - 12.0), 1.4, strip_col)
+        # Borderless horizontal pill: left color-changing line + mini map + crisp text
+        _rr(p, QRectF(rect.left() + 2.0, rect.top() + 6.0, 3.0, rect.height() - 12.0), 1.5, line_col)
 
         compact = rect.height() < 31.0
         map_pad_v = 2.0 if compact else 4.0
-        map_rect = QRectF(rect.left() + 8.0, rect.top() + map_pad_v, 40.0 if compact else 42.0, rect.height() - 2 * map_pad_v)
+        map_rect = QRectF(rect.left() + 9.0, rect.top() + map_pad_v, 40.0 if compact else 42.0, rect.height() - 2 * map_pad_v)
         draw_ukraine_map(
             p,
             map_rect,

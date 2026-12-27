@@ -538,6 +538,7 @@ class AlertMapPopup(QWidget):
     auto_geo_requested = pyqtSignal()
     refresh_requested = pyqtSignal()
     popup_theme_changed = pyqtSignal(str)
+    collapse_toggled = pyqtSignal(bool)
     nudge_requested = pyqtSignal(int)
     sound_toggled = pyqtSignal(bool)
     autostart_toggled = pyqtSignal(bool)
@@ -694,6 +695,10 @@ class AlertMapPopup(QWidget):
         self.chk_sound.toggled.connect(self.sound_toggled.emit)
         r2.addWidget(self.chk_sound)
 
+        self.chk_collapse = QCheckBox("Згорнути в лінію", self.drawer)
+        self.chk_collapse.toggled.connect(self.collapse_toggled.emit)
+        r2.addWidget(self.chk_collapse)
+
         self.chk_autostart = QCheckBox("Автозапуск з Windows", self.drawer)
         self.chk_autostart.toggled.connect(self.autostart_toggled.emit)
         r2.addWidget(self.chk_autostart)
@@ -755,6 +760,7 @@ class AlertMapPopup(QWidget):
         autostart: bool,
         appearance: Optional[TaskbarAppearance] = None,
         popup_theme: str = "auto",
+        collapsed: bool = False,
     ) -> None:
         app = appearance or TaskbarAppearance()
         new_surface = resolve_popup_surface(popup_theme, app)
@@ -796,6 +802,10 @@ class AlertMapPopup(QWidget):
         self.chk_sound.blockSignals(True)
         self.chk_sound.setChecked(sound_enabled)
         self.chk_sound.blockSignals(False)
+
+        self.chk_collapse.blockSignals(True)
+        self.chk_collapse.setChecked(collapsed)
+        self.chk_collapse.blockSignals(False)
 
         self.chk_autostart.blockSignals(True)
         self.chk_autostart.setChecked(autostart)

@@ -206,6 +206,31 @@ def test_theme_sync_and_popup_surface_resolution() -> None:
 
     cfg = WidgetConfig()
     assert cfg.popup_theme == "auto"
+    assert cfg.collapsed is False
+
+
+def test_collapsed_line_mode_and_layout(tmp_path: Path) -> None:
+    _ensure_qapp()
+    from taskbar import PILL_COLLAPSED_HORIZ_W, compute_taskbar_layout
+
+    layout = compute_taskbar_layout(collapsed=True)
+    assert layout.pill_rect.width() == PILL_COLLAPSED_HORIZ_W
+
+    pill = TaskbarAlertPill()
+    app_dark = TaskbarAppearance(bg_rgb=(0, 0, 0), is_light=False, source_label="test")
+    for mode in ("clear", "nearby", "alert"):
+        snap = build_demo_snapshot(mode, "rivne")
+        st = evaluate_region_status("rivne", snap)
+        pill.set_layout_mode(False, 16, 36, collapsed=True)
+        pill.update_state(st, snap.alerts, fetched_at=snap.fetched_at, appearance=app_dark, collapsed=True)
+        pm = pill.grab()
+        assert pm.width() == 16 and pm.height() == 36
+        assert pm.save(str(tmp_path / f"collapsed_h_{mode}.png"))
+
+        pill.set_layout_mode(True, 56, 16, collapsed=True)
+        pm_v = pill.grab()
+        assert pm_v.width() == 56 and pm_v.height() == 16
+        assert pm_v.save(str(tmp_path / f"collapsed_v_{mode}.png"))
 
 
 def test_render_transparent_popup_and_drawer_preview(tmp_path: Path) -> None:
