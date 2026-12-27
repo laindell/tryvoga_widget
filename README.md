@@ -6,8 +6,7 @@
 
 **🇺🇦 Українська** | [🇬🇧 English](README.en.md)
 
-Нативний віджет карти повітряних тривог України для панелі завдань Windows 11.  
-Реалізований у двох незалежних версіях — **Rust (Win32 + Direct2D)** та **Python (PyQt6)**.
+Нативний віджет карти повітряних тривог України для панелі завдань Windows 11, написаний на **Rust (Win32 + Direct2D)**.
 
 *Видавець: **Kawoman***
 
@@ -43,16 +42,16 @@
 
 ---
 
-## Порівняння версій: Rust vs Python
+## Архітектура та продуктивність
 
-| Параметр | [`rust/`](rust/) *(рекомендовано)* | [`python/`](python/) *(альтернатива)* |
-|---|---|---|
-| **Стек** | Rust + Win32 API + Direct2D + DirectWrite + WinHTTP | Python 3.12 + PyQt6 + requests |
-| **RAM у пасивному режимі** | **~16–18 МБ** | ~48 МБ |
-| **CPU у пасивному режимі** | **~0.07%** | ~3.8% |
-| **Розмір** | **~0.9 МБ** (один автономний `.exe`) | Потрібен Python + PyQt6 |
-| **Ресурси PE** | Вшита іконка + `CompanyName = Kawoman` | — |
-| **Тести** | `cargo test` (**6/6**) | `pytest` (**16/16**) |
+| Параметр | Значення (`rust/`) |
+|---|---|
+| **Стек** | Rust + Win32 API + Direct2D + DirectWrite + WinHTTP |
+| **RAM у пасивному режимі** | **~16–18 МБ** |
+| **CPU у пасивному режимі** | **~0.07%** |
+| **Розмір** | **~0.9 МБ** (один автономний `.exe`) |
+| **Ресурси PE** | Вшита іконка + `CompanyName = Kawoman` |
+| **Тести** | `cargo test` (**6/6**), геодані `pytest` |
 
 ---
 
@@ -60,7 +59,7 @@
 
 ```text
 tryvoga_widget/
-├── rust/                  # Основний нативний варіант (Win32 + Direct2D)
+├── rust/                  # Нативний віджет (Win32 + Direct2D)
 │   ├── src/               # Код Rust (main, d2d, ui_pill, ui_popup, map_renderer, wash, api, ...)
 │   ├── assets/            # Іконка tryvoga.ico (16/32/48/256 px)
 │   ├── data/              # Вбудовані GeoJSON-полігони України та сусідів
@@ -68,13 +67,14 @@ tryvoga_widget/
 │   ├── Cargo.toml
 │   ├── start_widget.bat
 │   └── run_widget.vbs
-├── python/                # Варіант на Python 3.12 + PyQt6
-│   ├── app.py, api.py, config.py, icons.py, map_renderer.py, regions.py, ...
-│   ├── data/
-│   ├── tests/
-│   ├── requirements.txt
-│   ├── start_widget.bat
-│   └── run_widget.vbs
+├── geodata/               # Верифікована географічна основа України (WGS84, KATOTTG)
+│   ├── oblasts.geojson    # 27 областей / АР Крим / м. Київ / м. Севастополь
+│   ├── districts.geojson  # 136 районів (реформа 2020)
+│   ├── hromadas.geojson   # 1 469 територіальних громад із перевіреною геометрією
+│   ├── region_mapping.json# Мапінг KATOTTG ↔ API IDs (ubilling / alerts.in.ua / UkraineAlarm)
+│   ├── build_geodata.py   # Відтворюваний скрипт складання та валідації
+│   ├── tests/             # Автоматичні перевірки цілісності (pytest)
+│   └── README.md          # Документація до геоданих
 ├── docs/screenshots/      # Скріншоти програми для README
 ├── README.md              # Документація (українською)
 └── README.en.md           # Documentation (English)
@@ -83,8 +83,6 @@ tryvoga_widget/
 ---
 
 ## Запуск і збірка
-
-### Rust-версія (`rust/`) — рекомендована
 
 Запуск готового `.exe`:
 ```powershell
@@ -99,21 +97,11 @@ cargo test
 cargo build --release
 ```
 
-### Python-версія (`python/`)
-
-```powershell
-cd python
-pip install -r requirements.txt
-pythonw.exe app.py
-```
-
-Запуск тестів:
+Перевірка геоданих:
 ```powershell
 $env:PYTHONDONTWRITEBYTECODE = '1'
-pytest -p no:cacheprovider python\tests\test_tryvoga.py -v
+pytest -p no:cacheprovider geodata\tests\test_geodata.py -v
 ```
-
-*(Доступний також демо-режим: `python app.py --demo red | yellow | clear`.)*
 
 ---
 

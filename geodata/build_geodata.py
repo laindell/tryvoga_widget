@@ -28,7 +28,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
-REGIONS_PY = PROJECT_ROOT / "python" / "regions.py"
 
 DEFAULT_RAW_DIR = Path(
     r"C:\Users\Lauri\.gemini\antigravity\brain\0d63241e-dc6d-4176-ac9d-e10e7c54833e\scratch\geodata_raw"
@@ -45,6 +44,37 @@ PARENT_BBOX_TOL = 0.05
 
 SPECIAL_STATUS_CITIES = ("UA80000000000093317", "UA85000000000065278")
 
+# Canonical 27-oblast table synced with rust/src/regions.rs
+WIDGET_REGIONS: Tuple[Dict[str, str], ...] = (
+    {"widget_id": "kyiv_city", "name_uk": "м. Київ", "name_en": "Kyiv City"},
+    {"widget_id": "kyiv_oblast", "name_uk": "Київська область", "name_en": "Kyiv Oblast"},
+    {"widget_id": "vinnytsia", "name_uk": "Вінницька область", "name_en": "Vinnytsia Oblast"},
+    {"widget_id": "volyn", "name_uk": "Волинська область", "name_en": "Volyn Oblast"},
+    {"widget_id": "dnipro", "name_uk": "Дніпропетровська область", "name_en": "Dnipropetrovsk Oblast"},
+    {"widget_id": "donetsk", "name_uk": "Донецька область", "name_en": "Donetsk Oblast"},
+    {"widget_id": "zhytomyr", "name_uk": "Житомирська область", "name_en": "Zhytomyr Oblast"},
+    {"widget_id": "zakarpattia", "name_uk": "Закарпатська область", "name_en": "Zakarpattia Oblast"},
+    {"widget_id": "zaporizhzhia", "name_uk": "Запорізька область", "name_en": "Zaporizhzhia Oblast"},
+    {"widget_id": "ivano_frankivsk", "name_uk": "Івано-Франківська область", "name_en": "Ivano-Frankivsk Oblast"},
+    {"widget_id": "kirovohrad", "name_uk": "Кіровоградська область", "name_en": "Kirovohrad Oblast"},
+    {"widget_id": "luhansk", "name_uk": "Луганська область", "name_en": "Luhansk Oblast"},
+    {"widget_id": "lviv", "name_uk": "Львівська область", "name_en": "Lviv Oblast"},
+    {"widget_id": "mykolaiv", "name_uk": "Миколаївська область", "name_en": "Mykolaiv Oblast"},
+    {"widget_id": "odesa", "name_uk": "Одеська область", "name_en": "Odesa Oblast"},
+    {"widget_id": "poltava", "name_uk": "Полтавська область", "name_en": "Poltava Oblast"},
+    {"widget_id": "rivne", "name_uk": "Рівненська область", "name_en": "Rivne Oblast"},
+    {"widget_id": "sumy", "name_uk": "Сумська область", "name_en": "Sumy Oblast"},
+    {"widget_id": "ternopil", "name_uk": "Тернопільська область", "name_en": "Ternopil Oblast"},
+    {"widget_id": "kharkiv", "name_uk": "Харківська область", "name_en": "Kharkiv Oblast"},
+    {"widget_id": "kherson", "name_uk": "Херсонська область", "name_en": "Kherson Oblast"},
+    {"widget_id": "khmelnytskyi", "name_uk": "Хмельницька область", "name_en": "Khmelnytskyi Oblast"},
+    {"widget_id": "cherkasy", "name_uk": "Черкаська область", "name_en": "Cherkasy Oblast"},
+    {"widget_id": "chernivtsi", "name_uk": "Чернівецька область", "name_en": "Chernivtsi Oblast"},
+    {"widget_id": "chernihiv", "name_uk": "Чернігівська область", "name_en": "Chernihiv Oblast"},
+    {"widget_id": "crimea", "name_uk": "Автономна Республіка Крим", "name_en": "AR Crimea"},
+    {"widget_id": "sevastopol", "name_uk": "м. Севастополь", "name_en": "Sevastopol"},
+)
+
 # Official post-2024 / legacy Ukrainian raion name equivalents (Verkhovna Rada
 # Resolutions #3984-IX, #2615-IX, etc.) mapping normalized old/alt -> normalized KATOTTG.
 VERIFIED_RAION_ALIASES: Dict[str, str] = {
@@ -57,9 +87,78 @@ VERIFIED_RAION_ALIASES: Dict[str, str] = {
     "володимир-волинський": "володимирський",
 }
 
-# Verified post-2024 / alternative hromada name equivalents (populated only after
-# auditing exact API discrepancies against official Ukrainian renamings).
-VERIFIED_HROMADA_ALIASES: Dict[str, str] = {}
+# Verified post-2024 official Ukrainian renamings (Verkhovna Rada Resolutions
+# #3984-IX, etc.) and exact spelling/typo variants in UkraineAlarm states.json,
+# strictly scoped by (norm_raion, norm_api_hromada) -> norm_katottg_hromada.
+VERIFIED_HROMADA_ALIASES: Dict[Tuple[str, str], str] = {
+    ("хмільницький", "жданівська"): "війтівецька",
+    ("володимирський", "володимир-волинська"): "володимирська",
+    ("павлоградський", "юр'ївська"): "юріївська",
+    ("синельниківський", "брагинівська"): "богинівська",
+    ("синельниківський", "іларіонівська"): "яворницька",
+    ("синельниківський", "першотравенська"): "шахтарська",
+    ("самарівський", "новомосковська"): "самарівська",
+    ("нікопольський", "першотравневська"): "мозолевська",
+    ("маріупольський", "мангушська"): "мангуська",
+    ("маріупольський", "нікольська"): "микільська",
+    ("донецький", "харцизьк"): "харцизька",
+    ("горлівський", "єнакієвська"): "єнакіївська",
+    ("бердичівський", "райгородська"): "райгородоцька",
+    ("звягельський", "новоград-волинська"): "звягельська",
+    ("ужгородський", "дубриницько-малоберезня"): "дубриницька",
+    ("бердянський", "коларівська"): "софіївська",
+    ("пологівський", "більмацька"): "кам'янська",
+    ("мелітопольський", "плодородненська"): "райхенфельдська",
+    ("мелітопольський", "чкаловська"): "гаврилівська",
+    ("фастівський", "глевахівська"): "глеваська",
+    ("бучанський", "гостомелська"): "гостомельська",
+    ("кропивницький", "новгородківська"): "кам'янецька",
+    ("новоукраїнський", "мар'янівська"): "великовисківська",
+    ("старобільський", "міловська"): "мілівська",
+    ("старобільський", "новопсковська"): "айдарська",
+    ("сіверськодонецький", "сєвєродонецька"): "сіверськодонецька",
+    ("шептицький", "червоноградська"): "шептицька",
+    ("яворівський", "новояворівськ"): "новояворівська",
+    ("первомайський", "синюхинобрідська"): "синюшинобрідська",
+    ("миколаївський", "первомайська"): "заводська",
+    ("миколаївський", "радсадівська"): "радісносадівська",
+    ("вознесенський", "южноукраїнська"): "південноукраїнська",
+    ("одеський", "таїровська"): "таїрівська",
+    ("одеський", "южненська"): "південнівська",
+    ("березівський", "андрієво-іванівська"): "чернівська",
+    ("березівський", "курісовська"): "курісівська",
+    ("березівський", "новокальчевська"): "новокальчівська",
+    ("болградський", "бородінська"): "буджацька",
+    ("болградський", "криниченська"): "криничненська",
+    ("болградський", "тарутинська"): "бессарабська",
+    ("ізмаїльський", "суворовська"): "катлабузька",
+    ("полтавський", "диканьська"): "диканська",
+    ("шосткинський", "дружбівська"): "хутір-михайлівська",
+    ("харківський", "південноміська"): "південна",
+    ("лозівський", "первомайська"): "златопільська",
+    ("чугуївський", "чкаловська"): "пролісненська",
+    ("берестинський", "красноградська"): "берестинська",
+    ("каховський", "асканія-нова"): "асканіє-нова",
+    ("кам'янець-подільський", "слобідсько-кульчієвецьк"): "слобідсько-кульчієвецька",
+    ("уманський", "монастрищенська"): "монастирищенська",
+    ("черкаський", "русько-полянська"): "руськополянська",
+    ("черкаський", "червонослобідська"): "слобідська",
+    ("звенигородський", "ватутінська"): "багачевська",
+    ("звенигородський", "катеринопільська"): "калинопільська",
+    ("чернівецький", "веренчацька"): "веренчанська",
+    ("чернівецький", "карапачівська"): "карапчівська",
+}
+
+# Exact disambiguation for the 3 same-name city-vs-rural/settlement pairs
+# inside the same district (verified against KATOTTG category/kind).
+VERIFIED_COMMUNITY_ID_OVERRIDES: Dict[int, str] = {
+    354: "UA12080090000039979",   # м. Покров та Покровська ТГ -> Покровська міська громада
+    353: "UA12080110000055958",   # Покровська ТГ -> Покровська сільська громада
+    969: "UA51100370000040590",   # м. Чорноморськ та Чорноморська ТГ -> Чорноморська міська громада
+    970: "UA51100390000087217",   # Чорноморська ТГ -> Чорноморська селищна громада
+    1180: "UA59080150000013842",  # Миколаївська сільська ТГ -> Миколаївська сільська громада
+    1181: "UA59080130000022249",  # Миколаївська селищна ТГ -> Миколаївська селищна громада
+}
 
 # Official Cabinet of Ministers of Ukraine Resolution #55 (27.01.2010) transliteration
 _UK_START = {
@@ -167,7 +266,7 @@ def norm_hromada(raw: str) -> str:
     # Strip parenthetical notes like "(м. X)" or "(колишня Y)"
     s = re.sub(r"\s*\([^)]*\)\s*", " ", s)
     s = " ".join(s.split())
-    return VERIFIED_HROMADA_ALIASES.get(s, s)
+    return s
 
 
 # ---------------- Geometry validation & normalization ----------------
@@ -323,8 +422,8 @@ def count_ring_self_intersections(ring: List[List[float]], cell_size: float = 0.
 def clean_geometry(
     geom: Dict[str, Any],
     stats: Dict[str, int],
-) -> Tuple[Optional[Dict[str, Any]], Optional[List[float]], Optional[List[float]], int]:
-    """Normalize Polygon / MultiPolygon geometry, returning (geom, bbox, centroid, vertices)."""
+) -> Tuple[Optional[Dict[str, Any]], Optional[List[float]], Optional[List[float]], int, int]:
+    """Normalize Polygon / MultiPolygon geometry, returning (geom, bbox, centroid, vertices, self_xings)."""
     gtype = geom.get("type")
     coords = geom.get("coordinates")
     if gtype not in ("Polygon", "MultiPolygon") or not isinstance(coords, list):
@@ -349,11 +448,12 @@ def clean_geometry(
             cleaned_polys.append(cleaned_rings)
 
     if not cleaned_polys:
-        return None, None, None, 0
+        return None, None, None, 0, 0
 
     min_lon = min_lat = float("inf")
     max_lon = max_lat = float("-inf")
     total_verts = 0
+    feature_self_xings = 0
     best_area = -1.0
     best_centroid = (0.0, 0.0)
     weighted_cx = 0.0
@@ -381,7 +481,9 @@ def clean_geometry(
                 if a > best_area:
                     best_area = a
                     best_centroid = (cx, cy)
-            stats["self_intersections_found"] += count_ring_self_intersections(ring)
+            xings = count_ring_self_intersections(ring)
+            feature_self_xings += xings
+            stats["self_intersections_found"] += xings
 
     centroid = (
         [round(weighted_cx / weighted_area, 6), round(weighted_cy / weighted_area, 6)]
@@ -394,46 +496,14 @@ def clean_geometry(
         out_geom = {"type": "Polygon", "coordinates": cleaned_polys[0]}
     else:
         out_geom = {"type": "MultiPolygon", "coordinates": cleaned_polys}
-    return out_geom, bbox, centroid, total_verts
+    return out_geom, bbox, centroid, total_verts, feature_self_xings
 
 
 # ---------------- Loaders for widget & external sources ----------------
 
-def load_widget_regions(regions_py: Path) -> Dict[str, Dict[str, str]]:
-    """Extract widget_id, name_uk, and name_en from python/regions.py via AST."""
-    tree = ast.parse(regions_py.read_text(encoding="utf-8"), filename=str(regions_py))
-    widget_items: List[Dict[str, str]] = []
-    region_en: Dict[str, str] = {}
-
-    for node in tree.body:
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            if node.target.id == "REGIONS" and isinstance(node.value, ast.Tuple):
-                for elt in node.value.elts:
-                    if isinstance(elt, ast.Call):
-                        kw = {
-                            k.arg: ast.literal_eval(k.value)
-                            for k in elt.keywords
-                            if k.arg in ("id", "name_uk", "short_name")
-                        }
-                        if "id" in kw and "name_uk" in kw:
-                            widget_items.append(kw)
-            elif node.target.id == "_REGION_EN" and isinstance(node.value, ast.Dict):
-                for k_node, v_node in zip(node.value.keys, node.value.values):
-                    if k_node is not None:
-                        k = ast.literal_eval(k_node)
-                        v = ast.literal_eval(v_node)
-                        region_en[k] = v[0]
-
-    by_norm_uk: Dict[str, Dict[str, str]] = {}
-    for item in widget_items:
-        wid = item["id"]
-        info = {
-            "widget_id": wid,
-            "name_uk": item["name_uk"],
-            "name_en": region_en.get(wid, item["name_uk"]),
-        }
-        by_norm_uk[norm_oblast(item["name_uk"])] = info
-    return by_norm_uk
+def load_widget_regions() -> Dict[str, Dict[str, str]]:
+    """Build normalized Ukrainian oblast name lookup from embedded WIDGET_REGIONS table."""
+    return {norm_oblast(item["name_uk"]): dict(item) for item in WIDGET_REGIONS}
 
 
 def load_alerts_in_ua_uids(path: Path) -> Dict[int, str]:
@@ -584,7 +654,7 @@ def main(raw_dir: Path = DEFAULT_RAW_DIR, out_dir: Path = SCRIPT_DIR) -> int:
     print(f"      Loaded {len(raw_geoms)} boundary geometries (duplicates skipped: {stream_dups})")
 
     print("[3/5] Loading widget & alert API mappings...")
-    widget_by_norm = load_widget_regions(REGIONS_PY)
+    widget_by_norm = load_widget_regions()
     ub_default = json.loads(ubilling_default_json.read_text(encoding="utf-8")).get("states", {})
     ub_aiu = json.loads(ubilling_aiu_json.read_text(encoding="utf-8")).get("states", {})
     ubilling_keys_all: Dict[str, str] = {}
@@ -618,6 +688,7 @@ def main(raw_dir: Path = DEFAULT_RAW_DIR, out_dir: Path = SCRIPT_DIR) -> int:
         }
 
     oblast_stats = make_stats()
+    oblast_self_xing_feats: List[str] = []
     oblast_features: List[Dict[str, Any]] = []
     oblast_bboxes: Dict[str, List[float]] = {}
     oblast_meta_map: Dict[str, Dict[str, Any]] = {}
@@ -636,7 +707,9 @@ def main(raw_dir: Path = DEFAULT_RAW_DIR, out_dir: Path = SCRIPT_DIR) -> int:
         if osm_id in seen_osm_l1:
             raise ValueError(f"Duplicate L1 osm_id {osm_id} for {code}")
         seen_osm_l1.add(osm_id)
-        geom, bbox, centroid, verts = clean_geometry(geom_raw, oblast_stats)
+        geom, bbox, centroid, verts, self_xings = clean_geometry(geom_raw, oblast_stats)
+        if self_xings > 0:
+            oblast_self_xing_feats.append(code)
         if geom is None or bbox is None or centroid is None:
             raise ValueError(f"Degenerate L1 geometry for {code}")
         fp = hashlib.sha1(json.dumps(geom, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -720,6 +793,7 @@ def main(raw_dir: Path = DEFAULT_RAW_DIR, out_dir: Path = SCRIPT_DIR) -> int:
             aiu_raion_scoped[(current_ocode, norm_raion(label))] = uid
 
     district_stats = make_stats()
+    district_self_xing_feats: List[str] = []
     district_features: List[Dict[str, Any]] = []
     district_bboxes: Dict[str, List[float]] = {}
     district_meta_map: Dict[str, Dict[str, Any]] = {}
@@ -739,7 +813,9 @@ def main(raw_dir: Path = DEFAULT_RAW_DIR, out_dir: Path = SCRIPT_DIR) -> int:
         if osm_id in seen_osm_l2:
             raise ValueError(f"Duplicate L2 osm_id {osm_id} for {code}")
         seen_osm_l2.add(osm_id)
-        geom, bbox, centroid, verts = clean_geometry(geom_raw, district_stats)
+        geom, bbox, centroid, verts, self_xings = clean_geometry(geom_raw, district_stats)
+        if self_xings > 0:
+            district_self_xing_feats.append(code)
         if geom is None or bbox is None or centroid is None:
             raise ValueError(f"Degenerate L2 geometry for {code}")
         fp = hashlib.sha1(json.dumps(geom, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -807,6 +883,7 @@ def main(raw_dir: Path = DEFAULT_RAW_DIR, out_dir: Path = SCRIPT_DIR) -> int:
 
     # ---------------- Build Hromadas ----------------
     hromada_stats = make_stats()
+    hromada_self_xing_feats: List[str] = []
     hromada_features: List[Dict[str, Any]] = []
     hromada_meta_map: Dict[str, Dict[str, Any]] = {}
     missing_geometry_territories: List[Dict[str, Any]] = []
@@ -816,20 +893,34 @@ def main(raw_dir: Path = DEFAULT_RAW_DIR, out_dir: Path = SCRIPT_DIR) -> int:
 
     # Prepare district-scoped community maps from states.json
     matched_ua_comm_ids: set[int] = set()
+    matched_hromada_api: Dict[str, Dict[str, Any]] = {}
     district_comm_lookup: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     for dcode, dnode in district_ua_node.items():
+        n_raion = norm_raion(district_meta_map[dcode]["full_name_uk"])
         cmap: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         for cnode in dnode.get("communities", []):
-            cmap[norm_hromada(cnode["communityName"])].append(cnode)
+            cid = int(cnode["communityId"])
+            if cid in VERIFIED_COMMUNITY_ID_OVERRIDES:
+                target_hcode = VERIFIED_COMMUNITY_ID_OVERRIDES[cid]
+                if target_hcode not in k_hromadas or k_hromadas[target_hcode]["raion_code"] != dcode:
+                    raise ValueError(
+                        f"Invalid VERIFIED_COMMUNITY_ID_OVERRIDES entry {cid} -> {target_hcode} (district {dcode})"
+                    )
+                if target_hcode in matched_hromada_api:
+                    raise ValueError(f"Duplicate override assignment for {target_hcode}")
+                matched_hromada_api[target_hcode] = cnode
+                matched_ua_comm_ids.add(cid)
+                continue
+            nh = norm_hromada(cnode["communityName"])
+            nh = VERIFIED_HROMADA_ALIASES.get((n_raion, nh), nh)
+            cmap[nh].append(cnode)
         district_comm_lookup[dcode] = cmap
 
-    # Secondary oblast-scoped fallback ONLY for hromadas unique within an oblast
-    # whose district differs or is unmatched (never match ambiguously).
-    matched_hromada_api: Dict[str, Dict[str, Any]] = {}
     for code in sorted(k_hromadas):
+        if code in matched_hromada_api:
+            continue
         row = k_hromadas[code]
         dcode = row["raion_code"]
-        ocode = row["region_code"]
         nh = norm_hromada(row["full_name"])
         cands = district_comm_lookup.get(dcode, {}).get(nh, [])
         if len(cands) == 1:
@@ -890,7 +981,9 @@ def main(raw_dir: Path = DEFAULT_RAW_DIR, out_dir: Path = SCRIPT_DIR) -> int:
         if osm_id in seen_osm_l3:
             raise ValueError(f"Duplicate L3 osm_id {osm_id} for {code}")
         seen_osm_l3.add(osm_id)
-        geom, bbox, centroid, verts = clean_geometry(geom_raw, hromada_stats)
+        geom, bbox, centroid, verts, self_xings = clean_geometry(geom_raw, hromada_stats)
+        if self_xings > 0:
+            hromada_self_xing_feats.append(code)
         if geom is None or bbox is None or centroid is None:
             raise ValueError(f"Degenerate L3 geometry for {code}")
         fp = hashlib.sha1(json.dumps(geom, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -1017,7 +1110,16 @@ def main(raw_dir: Path = DEFAULT_RAW_DIR, out_dir: Path = SCRIPT_DIR) -> int:
                     raise RuntimeError(f"Duplicate ukrainealarm_id {sk}: {ua_id_to_katottg[sk]} vs {code}")
                 ua_id_to_katottg[sk] = code
 
-    def write_fc(filename: str, name: str, layer: str, features: List[Dict[str, Any]], stats: Dict[str, int], missing_cnt: int, spatial_warns: List[str]) -> int:
+    def write_fc(
+        filename: str,
+        name: str,
+        layer: str,
+        features: List[Dict[str, Any]],
+        stats: Dict[str, int],
+        missing_cnt: int,
+        spatial_warns: List[str],
+        self_xing_feats: List[str],
+    ) -> int:
         fc = {
             "type": "FeatureCollection",
             "name": name,
@@ -1039,6 +1141,7 @@ def main(raw_dir: Path = DEFAULT_RAW_DIR, out_dir: Path = SCRIPT_DIR) -> int:
                     "rfc7946_winding": True,
                     "parent_links_valid": True,
                     "spatial_parent_bbox_warnings": len(spatial_warns),
+                    "self_intersection_features": self_xing_feats,
                     **stats,
                 },
             },
@@ -1050,9 +1153,9 @@ def main(raw_dir: Path = DEFAULT_RAW_DIR, out_dir: Path = SCRIPT_DIR) -> int:
         return len(data)
 
     print("[5/5] Writing outputs...")
-    sz_ob = write_fc("oblasts.geojson", "ukraine_oblasts", "oblast", oblast_features, oblast_stats, 0, [])
-    sz_di = write_fc("districts.geojson", "ukraine_districts", "district", district_features, district_stats, 0, spatial_warnings_l2)
-    sz_hr = write_fc("hromadas.geojson", "ukraine_hromadas", "hromada", hromada_features, hromada_stats, len(missing_geometry_territories), spatial_warnings_l3)
+    sz_ob = write_fc("oblasts.geojson", "ukraine_oblasts", "oblast", oblast_features, oblast_stats, 0, [], oblast_self_xing_feats)
+    sz_di = write_fc("districts.geojson", "ukraine_districts", "district", district_features, district_stats, 0, spatial_warnings_l2, district_self_xing_feats)
+    sz_hr = write_fc("hromadas.geojson", "ukraine_hromadas", "hromada", hromada_features, hromada_stats, len(missing_geometry_territories), spatial_warnings_l3, hromada_self_xing_feats)
 
     region_mapping = {
         "metadata": {
@@ -1093,6 +1196,11 @@ def main(raw_dir: Path = DEFAULT_RAW_DIR, out_dir: Path = SCRIPT_DIR) -> int:
                 "oblasts": oblast_stats,
                 "districts": district_stats,
                 "hromadas": hromada_stats,
+                "self_intersection_features": {
+                    "oblasts": oblast_self_xing_feats,
+                    "districts": district_self_xing_feats,
+                    "hromadas": hromada_self_xing_feats,
+                },
                 "spatial_warnings_districts": len(spatial_warnings_l2),
                 "spatial_warnings_hromadas": len(spatial_warnings_l3),
             },

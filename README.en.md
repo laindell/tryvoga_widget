@@ -6,8 +6,7 @@
 
 [🇺🇦 Українська](README.md) | **🇬🇧 English**
 
-A lightweight native Windows 11 taskbar widget displaying real-time air raid alerts across Ukraine.  
-Available in two self-contained implementations — **Rust (Win32 + Direct2D)** and **Python (PyQt6)**.
+A lightweight native Windows 11 taskbar widget displaying real-time air raid alerts across Ukraine, built with **Rust (Win32 + Direct2D)**.
 
 *Publisher: **Kawoman***
 
@@ -43,16 +42,16 @@ Available in two self-contained implementations — **Rust (Win32 + Direct2D)** 
 
 ---
 
-## Rust vs Python Comparison
+## Architecture & Performance
 
-| Metric | [`rust/`](rust/) *(recommended)* | [`python/`](python/) *(alternative)* |
-|---|---|---|
-| **Stack** | Rust + Win32 API + Direct2D + DirectWrite + WinHTTP | Python 3.12 + PyQt6 + requests |
-| **Passive RAM** | **~16–18 MB** | ~48 MB |
-| **Passive CPU** | **~0.07%** | ~3.8% |
-| **Footprint** | **~0.9 MB** (single standalone `.exe`) | Requires Python + PyQt6 |
-| **PE Metadata** | Embedded icon + `CompanyName = Kawoman` | — |
-| **Unit Tests** | `cargo test` (**6/6**) | `pytest` (**16/16**) |
+| Metric | Value (`rust/`) |
+|---|---|
+| **Stack** | Rust + Win32 API + Direct2D + DirectWrite + WinHTTP |
+| **Passive RAM** | **~16–18 MB** |
+| **Passive CPU** | **~0.07%** |
+| **Footprint** | **~0.9 MB** (single standalone `.exe`) |
+| **PE Metadata** | Embedded icon + `CompanyName = Kawoman` |
+| **Tests** | `cargo test` (**6/6**), geodata `pytest` |
 
 ---
 
@@ -60,7 +59,7 @@ Available in two self-contained implementations — **Rust (Win32 + Direct2D)** 
 
 ```text
 tryvoga_widget/
-├── rust/                  # Native Windows implementation (Win32 + Direct2D)
+├── rust/                  # Native Windows widget (Win32 + Direct2D)
 │   ├── src/               # Rust sources (main, d2d, ui_pill, ui_popup, map_renderer, wash, api, ...)
 │   ├── assets/            # Multi-size tryvoga.ico (16/32/48/256 px)
 │   ├── data/              # Embedded GeoJSON polygons for Ukraine & neighbors
@@ -68,13 +67,14 @@ tryvoga_widget/
 │   ├── Cargo.toml
 │   ├── start_widget.bat
 │   └── run_widget.vbs
-├── python/                # Python 3.12 + PyQt6 implementation
-│   ├── app.py, api.py, config.py, icons.py, map_renderer.py, regions.py, ...
-│   ├── data/
-│   ├── tests/
-│   ├── requirements.txt
-│   ├── start_widget.bat
-│   └── run_widget.vbs
+├── geodata/               # Verified Ukraine geographic foundation (WGS84, KATOTTG)
+│   ├── oblasts.geojson    # 27 oblasts / AR Crimea / Kyiv City / Sevastopol
+│   ├── districts.geojson  # 136 districts (post-2020 reform)
+│   ├── hromadas.geojson   # 1,469 territorial communities with verified geometry
+│   ├── region_mapping.json# KATOTTG ↔ API IDs (ubilling / alerts.in.ua / UkraineAlarm)
+│   ├── build_geodata.py   # Reproducible build & validation script
+│   ├── tests/             # Automated integrity test suite (pytest)
+│   └── README.md          # Geodata documentation
 ├── docs/screenshots/      # Screenshots embedded in README
 ├── README.md              # Documentation (Ukrainian)
 └── README.en.md           # Documentation (English)
@@ -83,8 +83,6 @@ tryvoga_widget/
 ---
 
 ## Build & Run
-
-### Rust Edition (`rust/`) — Recommended
 
 Run the compiled executable directly:
 ```powershell
@@ -99,21 +97,11 @@ cargo test
 cargo build --release
 ```
 
-### Python Edition (`python/`)
-
-```powershell
-cd python
-pip install -r requirements.txt
-pythonw.exe app.py
-```
-
-Run tests:
+Validate geodata:
 ```powershell
 $env:PYTHONDONTWRITEBYTECODE = '1'
-pytest -p no:cacheprovider python\tests\test_tryvoga.py -v
+pytest -p no:cacheprovider geodata\tests\test_geodata.py -v
 ```
-
-*(Demo preview mode is also available: `python app.py --demo red | yellow | clear`.)*
 
 ---
 
