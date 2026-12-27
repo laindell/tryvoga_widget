@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Dict, Optional
+import math
+from typing import Dict, Optional, Tuple
 
 from PyQt6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QCursor, QFont, QPainter, QPainterPath, QPen
+from PyQt6.QtGui import QBrush, QColor, QCursor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -22,8 +23,12 @@ from PyQt6.QtWidgets import (
 
 from api import RegionStatus, format_duration_uk
 from icons import (
+    draw_chevron_left,
+    draw_chevron_right,
     draw_close,
     draw_crosshair,
+    draw_minus,
+    draw_plus,
     draw_refresh,
     draw_sliders,
     make_icon,
@@ -39,8 +44,225 @@ from regions import NEIGHBORS, REGION_BY_ID, sorted_regions_for_ui
 from theme_sync import TaskbarAppearance
 
 POPUP_WIDTH = 690
-POPUP_HEIGHT_BASE = 548
-POPUP_HEIGHT_DRAWER = 640
+POPUP_HEIGHT_BASE = 524
+POPUP_HEIGHT_DRAWER = 652
+
+_WASH_CACHE: Dict[Tuple[str, int, int, bool], QPixmap] = {}
+_GRAIN_CACHE: Dict[str, QImage] = {}
+
+
+def _smoothstep(edge0: float, edge1: float, x: float) -> float:
+    if edge0 == edge1:
+        return 0.0
+    t = max(0.0, min(1.0, (x - edge0) / (edge1 - edge0)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _hash2(ix: int, iy: int, seed: int) -> float:
+    n = (ix * 374761393 + iy * 668265263 + seed * 2147483647) & 0xFFFFFFFF
+    n = ((n ^ (n >> 13)) * 1274126177) & 0xFFFFFFFF
+    n ^= n >> 16
+    return n / 4294967295.0
+
+
+def _value_noise(x: float, y: float, seed: int) -> float:
+    ix = math.floor(x)
+    iy = math.floor(y)
+    fx = x - ix
+    fy = y - iy
+    ux = fx * fx * (3.0 - 2.0 * fx)
+    uy = fy * fy * (3.0 - 2.0 * fy)
+    a = _hash2(ix, iy, seed)
+    b = _hash2(ix + 1, iy, seed)
+    c = _hash2(ix, iy + 1, seed)
+    d = _hash2(ix + 1, iy + 1, seed)
+    ab = a + (b - a) * ux
+    cd = c + (d - c) * ux
+    return ab + (cd - ab) * uy
+
+
+def _fbm(x: float, y: float, seed: int, octaves: int = 3) -> float:
+    val = 0.0
+    amp = 0.5
+    norm = 0.0
+    freq = 1.0
+    for i in range(octaves):
+        val += amp * _value_noise(x * freq, y * freq, seed + i * 31)
+        norm += amp
+        amp *= 0.5
+        freq *= 2.03
+    return val / norm
+
+
+def _get_grain_tile(level: str) -> QImage:
+    cached = _GRAIN_CACHE.get(level)
+    if cached is not None:
+        return cached
+    size = 128
+    buf = bytearray(size * size * 4)
+    idx = 0
+    if level == "nearby":
+        # Soft pastel/chalk paper grain matching Photo 2 watercolor texture
+        for y in range(size):
+            for x in range(size):
+                p = _value_noise(x * 0.28, y * 0.28, 17)
+                fine = _hash2(x, y, 101)
+                g = p * 0.65 + fine * 0.35
+                # Subtle bright/dark chalk modulation
+                if g >= 0.5:
+                    buf[idx] = 255
+                    buf[idx + 1] = 240
+                    buf[idx + 2] = 175
+                    buf[idx + 3] = int((g - 0.5) * 62)
+                else:
+                    buf[idx] = 58
+                    buf[idx + 1] = 42
+                    buf[idx + 2] = 8
+                    buf[idx + 3] = int((0.5 - g) * 58)
+                idx += 4
+    elif level == "alert":
+        # Distinct directional dry-brush / fibrous bristle texture along BL -> TR
+        inv_s2 = 0.70710678
+        for y in range(size):
+            for x in range(size):
+                s = (x - y) * inv_s2
+                t = (x + y) * inv_s2
+                fiber = _value_noise(s * 0.09, t * 0.85, 43)
+                coarse = _value_noise(s * 0.05, t * 0.32, 79)
+                speck = _hash2(x, y, 211)
+                g = fiber * 0.52 + coarse * 0.28 + speck * 0.20
+                if g >= 0.5:
+                    buf[idx] = 255
+                    buf[idx + 1] = 152
+                    buf[idx + 2] = 142
+                    buf[idx + 3] = int((g - 0.5) * 76)
+                else:
+                    buf[idx] = 48
+                    buf[idx + 1] = 8
+                    buf[idx + 2] = 8
+                    buf[idx + 3] = int((0.5 - g) * 86)
+                idx += 4
+    else:
+        # Quiet ultra-fine mist grain for clear state
+        for y in range(size):
+            for x in range(size):
+                fine = _hash2(x, y, 307)
+                buf[idx] = 255
+                buf[idx + 1] = 255
+                buf[idx + 2] = 255
+                buf[idx + 3] = int(abs(fine - 0.5) * 20)
+                idx += 4
+    img = QImage(buf, size, size, size * 4, QImage.Format.Format_RGBA8888).copy()
+    _GRAIN_CACHE[level] = img
+    return img
+
+
+def _get_wash_pixmap(level: str, width: int, height: int, is_light: bool) -> Optional[QPixmap]:
+    """Generate and cache a textured diagonal gradient wash (bottom-left -> top-right)."""
+    if level not in ("nearby", "alert", "clear") or width <= 0 or height <= 0:
+        return None
+    key = (level, width, height, is_light)
+    cached = _WASH_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    gw = max(72, width // 4)
+    gh = max(56, height // 4)
+    buf = bytearray(gw * gh * 4)
+    idx = 0
+    inv_w = 1.0 / max(1, gw - 1)
+    inv_h = 1.0 / max(1, gh - 1)
+
+    for y in range(gh):
+        v = y * inv_h  # 0 top -> 1 bottom
+        for x in range(gw):
+            u = x * inv_w  # 0 left -> 1 right
+            # Rotated brush frame anchored at bottom-left (u=0, v=1), angled ~38 deg up-right
+            du = u
+            dv = v - 1.0  # 0 at bottom edge -> -1 at top edge
+            s = du * 0.788 - dv * 0.616  # progress along stroke BL -> TR
+            t = du * 0.616 + dv * 0.788  # signed perp offset (- toward TL, + toward BR)
+
+            if level == "nearby":
+                # Soft watercolor/chalk brush stroke matching reference silhouette
+                edge_n = _fbm(u * 5.2, v * 5.2, 11, octaves=3) - 0.5
+                tip_n = _fbm(s * 4.5, t * 14.0, 23, octaves=3) - 0.5
+                bloom = _fbm(u * 8.2 + 1.3, v * 8.2 - 0.7, 29, octaves=3)
+                micro = _value_noise(u * 19.0, v * 19.0, 53)
+                ul = _smoothstep(-0.44, -0.31, t + edge_n * 0.10)
+                lr_limit = 0.37 - 0.16 * _smoothstep(0.50, 0.86, s)
+                lr = _smoothstep(lr_limit + 0.09, lr_limit - 0.06, t + edge_n * 0.10)
+                end = _smoothstep(0.86, 0.64, s + tip_n * 0.16)
+                grad = 1.0 - 0.42 * _smoothstep(0.05, 0.82, s)
+                mask = ul * lr * end * grad
+                tex = 0.66 + 0.38 * bloom + 0.18 * (micro - 0.5)
+                peak = 104.0 if is_light else 142.0
+                alpha = max(0, min(255, int(mask * tex * peak)))
+                if is_light:
+                    r_col, g_col, b_col = 232, 174, 24
+                else:
+                    # Golden yellow shifting slightly warmer toward BL
+                    r_col = int(238 + 14 * (1.0 - min(1.0, s)))
+                    g_col = int(178 + 30 * (1.0 - min(1.0, s)))
+                    b_col = int(34 + 28 * bloom * (1.0 - 0.35 * min(1.0, s)))
+            elif level == "alert":
+                # Distinct red directional dry-brush / fibrous bristle stroke in same lower silhouette
+                streak = _fbm(s * 2.8, t * 14.0, 61, octaves=3)
+                coarse = _fbm(u * 4.0, v * 4.0, 97, octaves=2) - 0.5
+                bristle = _value_noise(s * 8.5, t * 30.0, 131)
+                tip_n = (streak - 0.5) * 0.22 + coarse * 0.12
+                ul = _smoothstep(-0.44, -0.30, t + coarse * 0.10 + (streak - 0.5) * 0.07)
+                lr_limit = 0.38 - 0.16 * _smoothstep(0.50, 0.86, s)
+                lr = _smoothstep(lr_limit + 0.09, lr_limit - 0.06, t + coarse * 0.10 + (streak - 0.5) * 0.07)
+                end = _smoothstep(0.87, 0.62, s + tip_n)
+                grad = 1.0 - 0.40 * _smoothstep(0.05, 0.84, s)
+                mask = ul * lr * end * grad
+                tex = 0.58 + 0.46 * streak + 0.22 * (bristle - 0.5)
+                peak = 108.0 if is_light else 148.0
+                alpha = max(0, min(255, int(mask * tex * peak)))
+                if is_light:
+                    r_col, g_col, b_col = 216, 46, 38
+                else:
+                    r_col = int(208 + 28 * (1.0 - min(1.0, s)))
+                    g_col = int(36 + 24 * streak * (1.0 - 0.4 * min(1.0, s)))
+                    b_col = int(36 + 18 * (1.0 - min(1.0, s)))
+            else:
+                # Calm emerald mist in the same lower-left sweep
+                mist = _fbm(u * 3.4, v * 3.4, 163, octaves=2)
+                ul = _smoothstep(-0.42, -0.24, t + (mist - 0.5) * 0.10)
+                lr = _smoothstep(0.42, 0.22, t + (mist - 0.5) * 0.10)
+                end = _smoothstep(0.82, 0.46, s + (mist - 0.5) * 0.12)
+                grad = 1.0 - 0.45 * _smoothstep(0.05, 0.80, s)
+                mask = ul * lr * end * grad
+                tex = 0.72 + 0.36 * mist
+                peak = 48.0 if is_light else 60.0
+                alpha = max(0, min(255, int(mask * tex * peak)))
+                if is_light:
+                    r_col, g_col, b_col = 24, 148, 82
+                else:
+                    r_col, g_col, b_col = 72, 198, 132
+
+            buf[idx] = r_col
+            buf[idx + 1] = g_col
+            buf[idx + 2] = b_col
+            buf[idx + 3] = alpha
+            idx += 4
+
+    base_img = QImage(buf, gw, gh, gw * 4, QImage.Format.Format_RGBA8888).copy()
+    pm = QPixmap(width, height)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    p.drawImage(QRectF(0, 0, width, height), base_img)
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+    p.setOpacity(0.55 if level == "nearby" else (0.65 if level == "alert" else 0.35))
+    p.fillRect(0, 0, width, height, QBrush(_get_grain_tile(level)))
+    p.end()
+
+    if len(_WASH_CACHE) > 24:
+        _WASH_CACHE.clear()
+    _WASH_CACHE[key] = pm
+    return pm
 
 
 @dataclass(frozen=True)
@@ -113,9 +335,9 @@ def resolve_popup_surface(popup_theme: str, appearance: TaskbarAppearance) -> Po
             outer_border=QColor(0, 0, 0, 30),
             card_bg=QColor("#ffffff"),
             card_border=QColor(0, 0, 0, 18),
-            map_bg=QColor("#eceff4"),
+            map_bg=QColor(236, 239, 244, 232),
             map_border=QColor(0, 0, 0, 20),
-            drawer_bg=QColor("#ffffff"),
+            drawer_bg=QColor(255, 255, 255, 232),
             drawer_border=QColor(0, 0, 0, 18),
             ctrl_bg_css="#ffffff",
             ctrl_hover_css="#f3f4f6",
@@ -130,9 +352,9 @@ def resolve_popup_surface(popup_theme: str, appearance: TaskbarAppearance) -> Po
             outer_border=QColor(255, 255, 255, 26),
             card_bg=QColor("#242424"),
             card_border=QColor(255, 255, 255, 16),
-            map_bg=QColor("#151517"),
-            map_border=QColor(255, 255, 255, 16),
-            drawer_bg=QColor("#232326"),
+            map_bg=QColor(18, 19, 22, 226),
+            map_border=QColor(255, 255, 255, 18),
+            drawer_bg=QColor(30, 30, 34, 224),
             drawer_border=QColor(255, 255, 255, 18),
             ctrl_bg_css="#242424",
             ctrl_hover_css="#2d2d30",
@@ -240,21 +462,29 @@ QComboBox QAbstractItemView {{
 QPushButton {{
     background-color: {surf.ctrl_bg_css}; color: #1f2937;
     border: 1px solid {surf.ctrl_border_css}; border-radius: 8px;
-    padding: 4px 10px; font-family: "Segoe UI"; font-size: 8.5pt; font-weight: 500;
+    padding: 0px 10px 1px 10px; font-family: "Segoe UI"; font-size: 8.5pt; font-weight: 500;
 }}
 QPushButton:hover {{ background-color: {surf.ctrl_hover_css}; border-color: rgba(0,0,0,0.24); }}
 QPushButton:checked {{ background-color: rgba(19,115,51,0.14); border-color: #137333; color: #0f5223; }}
-QPushButton#segBtn {{ padding: 3px 9px; font-size: 8pt; border-radius: 6px; }}
+QPushButton#iconBtn {{ padding: 0px; border-radius: 8px; }}
+QPushButton#nudgeBtn {{ padding: 0px; border-radius: 6px; }}
+QPushButton#segBtn {{ padding: 0px 10px 1px 10px; font-size: 8pt; border-radius: 6px; }}
 QPushButton#segBtn:checked {{ background-color: #171717; border-color: #171717; color: #ffffff; }}
 QPushButton#mapZoomBtn {{
     background-color: rgba(255,255,255,0.82); color: #1f2937;
     border: 1px solid rgba(0,0,0,0.16); border-radius: 6px;
-    padding: 0px; font-family: "Segoe UI"; font-size: 10pt; font-weight: 600;
+    padding: 0px;
 }}
 QPushButton#mapZoomBtn:hover {{ background-color: rgba(255,255,255,0.96); border-color: rgba(0,0,0,0.28); }}
-QPushButton#btnClose {{ background: transparent; border: none; border-radius: 6px; padding: 4px; }}
+QPushButton#mapZoomReset {{
+    background-color: rgba(255,255,255,0.82); color: #1f2937;
+    border: 1px solid rgba(0,0,0,0.16); border-radius: 6px;
+    padding: 0px 6px 1px 6px; font-size: 8pt;
+}}
+QPushButton#mapZoomReset:hover {{ background-color: rgba(255,255,255,0.96); border-color: rgba(0,0,0,0.28); }}
+QPushButton#btnClose {{ background: transparent; border: none; border-radius: 6px; padding: 0px; }}
 QPushButton#btnClose:hover {{ background-color: rgba(0,0,0,0.08); }}
-QPushButton#btnQuit {{ background-color: rgba(196,43,28,0.12); border-color: rgba(196,43,28,0.34); color: #9e2419; }}
+QPushButton#btnQuit {{ background-color: rgba(196,43,28,0.12); border-color: rgba(196,43,28,0.34); color: #9e2419; padding: 0px 12px 1px 12px; }}
 QPushButton#btnQuit:hover {{ background-color: #c42b1c; color: #ffffff; }}
 QCheckBox {{ color: #374151; font-family: "Segoe UI"; font-size: 8.2pt; spacing: 6px; }}
 QCheckBox::indicator {{ width: 14px; height: 14px; border-radius: 3px; border: 1px solid rgba(0,0,0,0.26); background: {surf.ctrl_bg_css}; }}
@@ -277,21 +507,29 @@ QComboBox QAbstractItemView {{
 QPushButton {{
     background-color: {surf.ctrl_bg_css}; color: #e5e5e5;
     border: 1px solid {surf.ctrl_border_css}; border-radius: 8px;
-    padding: 4px 10px; font-family: "Segoe UI"; font-size: 8.5pt; font-weight: 500;
+    padding: 0px 10px 1px 10px; font-family: "Segoe UI"; font-size: 8.5pt; font-weight: 500;
 }}
 QPushButton:hover {{ background-color: {surf.ctrl_hover_css}; border-color: rgba(255,255,255,0.24); }}
 QPushButton:checked {{ background-color: rgba(33,54,46,0.88); border-color: #56c288; color: #eafaf1; }}
-QPushButton#segBtn {{ padding: 3px 9px; font-size: 8pt; border-radius: 6px; }}
+QPushButton#iconBtn {{ padding: 0px; border-radius: 8px; }}
+QPushButton#nudgeBtn {{ padding: 0px; border-radius: 6px; }}
+QPushButton#segBtn {{ padding: 0px 10px 1px 10px; font-size: 8pt; border-radius: 6px; }}
 QPushButton#segBtn:checked {{ background-color: rgba(255,255,255,0.18); border-color: rgba(255,255,255,0.34); color: #ffffff; }}
 QPushButton#mapZoomBtn {{
     background-color: rgba(24,26,32,0.78); color: #e5e7eb;
     border: 1px solid rgba(255,255,255,0.16); border-radius: 6px;
-    padding: 0px; font-family: "Segoe UI"; font-size: 10pt; font-weight: 600;
+    padding: 0px;
 }}
 QPushButton#mapZoomBtn:hover {{ background-color: rgba(42,45,54,0.92); border-color: rgba(255,255,255,0.30); }}
-QPushButton#btnClose {{ background: transparent; border: none; border-radius: 6px; padding: 4px; }}
+QPushButton#mapZoomReset {{
+    background-color: rgba(24,26,32,0.78); color: #e5e7eb;
+    border: 1px solid rgba(255,255,255,0.16); border-radius: 6px;
+    padding: 0px 6px 1px 6px; font-size: 8pt;
+}}
+QPushButton#mapZoomReset:hover {{ background-color: rgba(42,45,54,0.92); border-color: rgba(255,255,255,0.30); }}
+QPushButton#btnClose {{ background: transparent; border: none; border-radius: 6px; padding: 0px; }}
 QPushButton#btnClose:hover {{ background-color: rgba(255,255,255,0.12); }}
-QPushButton#btnQuit {{ background-color: rgba(184,57,50,0.28); border-color: rgba(255,123,114,0.38); color: #ffbdb8; }}
+QPushButton#btnQuit {{ background-color: rgba(184,57,50,0.28); border-color: rgba(255,123,114,0.38); color: #ffbdb8; padding: 0px 12px 1px 12px; }}
 QPushButton#btnQuit:hover {{ background-color: #b83932; color: #ffffff; }}
 QCheckBox {{ color: #e2e8f0; font-family: "Segoe UI"; font-size: 8.2pt; spacing: 6px; }}
 QCheckBox::indicator {{ width: 14px; height: 14px; border-radius: 3px; border: 1px solid rgba(255,255,255,0.28); background: {surf.ctrl_bg_css}; }}
@@ -324,7 +562,7 @@ class UkraineMapWidget(QWidget):
         self._drag_last = QPointF()
 
         self.btn_zoom_reset = QPushButton("100%", self)
-        self.btn_zoom_reset.setObjectName("mapZoomBtn")
+        self.btn_zoom_reset.setObjectName("mapZoomReset")
         self.btn_zoom_reset.setFixedHeight(26)
         self.btn_zoom_reset.setToolTip("Скинути масштаб (100%)")
         self.btn_zoom_reset.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
@@ -335,21 +573,29 @@ class UkraineMapWidget(QWidget):
         self.btn_zoom_reset.setFont(rf)
         self.btn_zoom_reset.setVisible(False)
 
-        self.btn_zoom_out = QPushButton("\u2212", self)
+        self.btn_zoom_out = QPushButton(self)
         self.btn_zoom_out.setObjectName("mapZoomBtn")
         self.btn_zoom_out.setFixedSize(26, 26)
+        self.btn_zoom_out.setIconSize(QSize(14, 14))
         self.btn_zoom_out.setToolTip("Віддалити (−)")
         self.btn_zoom_out.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_zoom_out.clicked.connect(self.zoom_out)
 
-        self.btn_zoom_in = QPushButton("+", self)
+        self.btn_zoom_in = QPushButton(self)
         self.btn_zoom_in.setObjectName("mapZoomBtn")
         self.btn_zoom_in.setFixedSize(26, 26)
+        self.btn_zoom_in.setIconSize(QSize(14, 14))
         self.btn_zoom_in.setToolTip("Приблизити (+)")
         self.btn_zoom_in.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_zoom_in.clicked.connect(self.zoom_in)
 
+        self.apply_icon_colors(self._surface.is_light)
         self._position_zoom_controls()
+
+    def apply_icon_colors(self, is_light: bool) -> None:
+        col = "#1f2937" if is_light else "#e5e7eb"
+        self.btn_zoom_out.setIcon(make_icon(draw_minus, col, 14))
+        self.btn_zoom_in.setIcon(make_icon(draw_plus, col, 14))
 
     def _position_zoom_controls(self) -> None:
         margin = 10
@@ -430,10 +676,13 @@ class UkraineMapWidget(QWidget):
         *,
         surface: PopupSurface,
     ) -> None:
+        light_changed = surface.is_light != self._surface.is_light
         self._alerts = dict(alerts)
         self._changed_at = dict(changed_at)
         self._selected_region_id = selected_region_id
         self._surface = surface
+        if light_changed:
+            self.apply_icon_colors(surface.is_light)
         self.update()
 
     def _map_rect(self) -> QRectF:
@@ -584,12 +833,12 @@ class _HeaderCard(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setFixedHeight(60)
+        self.setFixedHeight(46)
         self._level = "error"
         self._surface = resolve_popup_surface("dark", TaskbarAppearance())
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(20, 8, 12, 8)
+        layout.setContentsMargins(4, 0, 0, 2)
         layout.setSpacing(10)
 
         left = QVBoxLayout()
@@ -628,7 +877,7 @@ class _HeaderCard(QWidget):
         self.btn_close = QPushButton(self)
         self.btn_close.setObjectName("btnClose")
         self.btn_close.setFixedSize(28, 28)
-        self.btn_close.setIconSize(QSize(16, 16))
+        self.btn_close.setIconSize(QSize(14, 14))
         self.btn_close.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_close.clicked.connect(self.close_requested.emit)
         layout.addWidget(self.btn_close, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -663,40 +912,17 @@ class _HeaderCard(QWidget):
             self.lbl_subtitle.setText(status.error or "Не вдалося отримати дані")
             accent = "#6b7280"
 
-        title_col = "#171717" if light else "#f3f3f3"
-        sub_col = "#4b5563" if light else "#cbd5e1"
-        upd_col = "#6b7280" if light else "#a1a1aa"
+        title_col = "#111827" if light else "#ffffff"
+        sub_col = "#374151" if light else "#e2e8f0"
+        upd_col = "#4b5563" if light else "#cbd5e1"
         self.lbl_title.setStyleSheet(f"color: {title_col};")
         self.lbl_subtitle.setStyleSheet(f"color: {sub_col};")
         self.lbl_count.setStyleSheet(f"color: {accent};")
         self.lbl_updated.setStyleSheet(f"color: {upd_col};")
         self.lbl_count.setText(f"{status.total_active} / 27 обл." if status.level != "error" else "")
         self.lbl_updated.setText(f"оновлено {fetched_at.strftime('%H:%M')}" if fetched_at else "")
-        self.btn_close.setIcon(make_icon(draw_close, "#4b5563" if light else "#d4d4d8", 16))
+        self.btn_close.setIcon(make_icon(draw_close, "#4b5563" if light else "#e5e7eb", 14))
         self.update()
-
-    def paintEvent(self, event) -> None:  # type: ignore[override]
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        path = QPainterPath()
-        path.addRoundedRect(r, 8.0, 8.0)
-        p.setBrush(self._surface.card_bg)
-        p.setPen(QPen(self._surface.card_border, 1.0))
-        p.drawPath(path)
-
-        colors = {
-            "alert": QColor("#c42b1c") if self._surface.is_light else QColor("#ff7b72"),
-            "nearby": QColor("#8a5a00") if self._surface.is_light else QColor("#f2c14e"),
-            "clear": QColor("#137333") if self._surface.is_light else QColor("#56c288"),
-            "error": QColor("#6b7280"),
-        }
-        strip = QPainterPath()
-        strip.addRoundedRect(QRectF(r.left() + 1.0, r.top() + 10.0, 3.5, r.height() - 20.0), 1.8, 1.8)
-        p.setBrush(colors.get(self._level, colors["error"]))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawPath(strip)
-        p.end()
 
 
 def _legend_dot(color_hex: str, label: str) -> tuple[QWidget, QLabel]:
@@ -761,12 +987,13 @@ class AlertMapPopup(QWidget):
         self.setFixedSize(POPUP_WIDTH, POPUP_HEIGHT_BASE)
 
         self._surface = resolve_popup_surface("dark", TaskbarAppearance())
+        self._status_level = "error"
         self._suppress_combo = False
         self.setStyleSheet(_build_qss(self._surface))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 14)
-        root.setSpacing(12)
+        root.setSpacing(10)
 
         # Header card
         self.header = _HeaderCard(self)
@@ -778,44 +1005,7 @@ class AlertMapPopup(QWidget):
         self.map_widget.region_clicked.connect(self.region_selected.emit)
         root.addWidget(self.map_widget, 1)
 
-        # Clean 4-item toolbar (Region, Auto-geo, Refresh, Settings)
-        bar = QHBoxLayout()
-        bar.setSpacing(8)
-
-        self.combo_region = QComboBox(self)
-        self.combo_region.setMinimumWidth(240)
-        for reg in sorted_regions_for_ui():
-            self.combo_region.addItem(reg.name_uk, reg.id)
-        self.combo_region.currentIndexChanged.connect(self._on_combo_changed)
-        bar.addWidget(self.combo_region, 1)
-
-        self.btn_geo = QPushButton("Авто-гео", self)
-        self.btn_geo.setCheckable(True)
-        self.btn_geo.setFixedHeight(34)
-        self.btn_geo.setIconSize(QSize(14, 14))
-        self.btn_geo.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_geo.clicked.connect(self.auto_geo_requested.emit)
-        bar.addWidget(self.btn_geo)
-
-        self.btn_refresh = QPushButton(self)
-        self.btn_refresh.setFixedSize(34, 34)
-        self.btn_refresh.setIconSize(QSize(15, 15))
-        self.btn_refresh.setToolTip("Оновити дані")
-        self.btn_refresh.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_refresh.clicked.connect(self.refresh_requested.emit)
-        bar.addWidget(self.btn_refresh)
-
-        self.btn_settings = QPushButton(self)
-        self.btn_settings.setCheckable(True)
-        self.btn_settings.setFixedSize(34, 34)
-        self.btn_settings.setIconSize(QSize(15, 15))
-        self.btn_settings.setToolTip("Налаштування")
-        self.btn_settings.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_settings.clicked.connect(self._toggle_drawer)
-        bar.addWidget(self.btn_settings)
-        root.addLayout(bar)
-
-        # Quiet legend strip
+        # Quiet legend strip with settings/region drawer toggle on the right
         legend = QHBoxLayout()
         legend.setSpacing(16)
         self._legend_labels = []
@@ -827,21 +1017,60 @@ class AlertMapPopup(QWidget):
         ):
             w, lbl = _legend_dot(col_hex, txt)
             self._legend_labels.append(lbl)
-            legend.addWidget(w)
+            legend.addWidget(w, 0, Qt.AlignmentFlag.AlignVCenter)
         legend.addStretch(1)
         self.lbl_geo_note = QLabel("", self)
         gf = QFont("Segoe UI")
         gf.setPixelSize(11)
         self.lbl_geo_note.setFont(gf)
-        legend.addWidget(self.lbl_geo_note)
+        legend.addWidget(self.lbl_geo_note, 0, Qt.AlignmentFlag.AlignVCenter)
+        legend.addSpacing(4)
+
+        self.btn_settings = QPushButton(self)
+        self.btn_settings.setObjectName("iconBtn")
+        self.btn_settings.setCheckable(True)
+        self.btn_settings.setFixedSize(28, 28)
+        self.btn_settings.setIconSize(QSize(14, 14))
+        self.btn_settings.setToolTip("Налаштування та вибір регіону")
+        self.btn_settings.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_settings.clicked.connect(self._toggle_drawer)
+        legend.addWidget(self.btn_settings, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(legend)
 
-        # Compact 2-row Settings Drawer
+        # Compact 3-row Settings Drawer (region selector + theme/offset + toggles)
         self.drawer = _SettingsDrawer(self)
         self.drawer.setVisible(False)
         dlay = QVBoxLayout(self.drawer)
         dlay.setContentsMargins(12, 10, 12, 10)
         dlay.setSpacing(8)
+
+        # Row 0: Region selector + Auto-geo + Refresh
+        r0 = QHBoxLayout()
+        r0.setSpacing(8)
+        self.combo_region = QComboBox(self.drawer)
+        self.combo_region.setMinimumWidth(220)
+        for reg in sorted_regions_for_ui():
+            self.combo_region.addItem(reg.name_uk, reg.id)
+        self.combo_region.currentIndexChanged.connect(self._on_combo_changed)
+        r0.addWidget(self.combo_region, 1)
+
+        self.btn_geo = QPushButton("Авто-гео", self.drawer)
+        self.btn_geo.setCheckable(True)
+        self.btn_geo.setFixedHeight(30)
+        self.btn_geo.setIconSize(QSize(14, 14))
+        self.btn_geo.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_geo.clicked.connect(self.auto_geo_requested.emit)
+        r0.addWidget(self.btn_geo)
+
+        self.btn_refresh = QPushButton(self.drawer)
+        self.btn_refresh.setObjectName("iconBtn")
+        self.btn_refresh.setFixedSize(30, 30)
+        self.btn_refresh.setIconSize(QSize(14, 14))
+        self.btn_refresh.setToolTip("Оновити дані")
+        self.btn_refresh.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_refresh.clicked.connect(self.refresh_requested.emit)
+        r0.addWidget(self.btn_refresh)
+        dlay.addLayout(r0)
 
         # Row 1: Window theme (Авто / Прозоре / Темне / Світле) + detected taskbar label + Offset
         r1 = QHBoxLayout()
@@ -860,6 +1089,7 @@ class AlertMapPopup(QWidget):
             b = QPushButton(txt, self.drawer)
             b.setObjectName("segBtn")
             b.setCheckable(True)
+            b.setFixedHeight(24)
             b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
             b.clicked.connect(lambda checked=False, k=key: self.popup_theme_changed.emit(k))
             self._theme_btns[key] = b
@@ -876,20 +1106,26 @@ class AlertMapPopup(QWidget):
         lbl_pos = QLabel("Зсув:", self.drawer)
         self._drawer_labels.append(lbl_pos)
         r1.addWidget(lbl_pos)
-        btn_l = QPushButton("‹", self.drawer)
-        btn_l.setObjectName("segBtn")
-        btn_l.setFixedWidth(24)
-        btn_l.clicked.connect(lambda: self.nudge_requested.emit(10))
-        r1.addWidget(btn_l)
+        self.btn_nudge_l = QPushButton(self.drawer)
+        self.btn_nudge_l.setObjectName("nudgeBtn")
+        self.btn_nudge_l.setFixedSize(24, 24)
+        self.btn_nudge_l.setIconSize(QSize(12, 12))
+        self.btn_nudge_l.setToolTip("Зсунути лівіше")
+        self.btn_nudge_l.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_nudge_l.clicked.connect(lambda: self.nudge_requested.emit(10))
+        r1.addWidget(self.btn_nudge_l)
         self.lbl_offset = QLabel("6 px", self.drawer)
         self.lbl_offset.setFixedWidth(38)
         self.lbl_offset.setAlignment(Qt.AlignmentFlag.AlignCenter)
         r1.addWidget(self.lbl_offset)
-        btn_r = QPushButton("›", self.drawer)
-        btn_r.setObjectName("segBtn")
-        btn_r.setFixedWidth(24)
-        btn_r.clicked.connect(lambda: self.nudge_requested.emit(-10))
-        r1.addWidget(btn_r)
+        self.btn_nudge_r = QPushButton(self.drawer)
+        self.btn_nudge_r.setObjectName("nudgeBtn")
+        self.btn_nudge_r.setFixedSize(24, 24)
+        self.btn_nudge_r.setIconSize(QSize(12, 12))
+        self.btn_nudge_r.setToolTip("Зсунути правіше")
+        self.btn_nudge_r.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_nudge_r.clicked.connect(lambda: self.nudge_requested.emit(-10))
+        r1.addWidget(self.btn_nudge_r)
         dlay.addLayout(r1)
 
         # Row 2: Sound + Autostart + Quit
@@ -910,6 +1146,7 @@ class AlertMapPopup(QWidget):
         r2.addStretch(1)
         btn_quit = QPushButton("Вийти", self.drawer)
         btn_quit.setObjectName("btnQuit")
+        btn_quit.setFixedHeight(26)
         btn_quit.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_quit.clicked.connect(self.quit_requested.emit)
         r2.addWidget(btn_quit)
@@ -923,8 +1160,11 @@ class AlertMapPopup(QWidget):
         ico_col = "#4b5563" if light else "#d4d4d8"
         geo_col = "#137333" if light else "#56c288"
         self.btn_geo.setIcon(make_icon(draw_crosshair, geo_col, 14))
-        self.btn_refresh.setIcon(make_icon(draw_refresh, ico_col, 15))
-        self.btn_settings.setIcon(make_icon(draw_sliders, ico_col, 15))
+        self.btn_refresh.setIcon(make_icon(draw_refresh, ico_col, 14))
+        self.btn_settings.setIcon(make_icon(draw_sliders, ico_col, 14))
+        self.btn_nudge_l.setIcon(make_icon(draw_chevron_left, ico_col, 12))
+        self.btn_nudge_r.setIcon(make_icon(draw_chevron_right, ico_col, 12))
+        self.map_widget.apply_icon_colors(light)
 
         leg_col = "#4b5563" if light else "#cbd5e1"
         for lbl in self._legend_labels:
@@ -974,6 +1214,7 @@ class AlertMapPopup(QWidget):
             self.drawer.set_surface(new_surface)
             self._apply_icon_colors(new_surface)
 
+        self._status_level = status.level
         self.header.set_state(status, fetched_at, demo_mode, self._surface)
         self.map_widget.update_data(alerts, changed_at, status.region_id, surface=self._surface)
 
@@ -1064,6 +1305,17 @@ class AlertMapPopup(QWidget):
         path = QPainterPath()
         path.addRoundedRect(r, 12.0, 12.0)
         p.setBrush(self._surface.outer_bg)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPath(path)
+
+        wash = _get_wash_pixmap(self._status_level, self.width(), self.height(), self._surface.is_light)
+        if wash is not None:
+            p.save()
+            p.setClipPath(path)
+            p.drawPixmap(0, 0, wash)
+            p.restore()
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(self._surface.outer_border, 1.0))
         p.drawPath(path)
         p.end()

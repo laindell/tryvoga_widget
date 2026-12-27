@@ -250,7 +250,15 @@ def test_render_transparent_popup_and_drawer_preview(tmp_path: Path) -> None:
     )
 
     popup = AlertMapPopup()
+    assert popup.combo_region.parent() is popup.drawer
+    assert popup.btn_geo.parent() is popup.drawer
+    assert popup.btn_refresh.parent() is popup.drawer
+    assert popup.btn_settings.parent() is popup
+    assert popup.drawer.isHidden()
+    assert popup.grab().save(str(tmp_path / "popup_collapsed.png"))
+
     popup.set_drawer_open(True)
+    assert not popup.drawer.isHidden()
     popup.update_state(
         st,
         snap.alerts,
@@ -419,3 +427,59 @@ def test_map_zoom_pan_and_hit_test(tmp_path: Path) -> None:
     assert abs(mw._zoom - 1.0) < 1e-4
     assert mw._pan_x == 0.0 and mw._pan_y == 0.0
     assert mw.btn_zoom_reset.isHidden()
+
+
+def test_hidpi_vector_icon_engine() -> None:
+    from PyQt6.QtCore import QSize
+    from PyQt6.QtGui import QIcon
+    from icons import draw_plus, draw_sliders, make_icon
+
+    _ensure_qapp()
+    for fn in (draw_sliders, draw_plus):
+        icon = make_icon(fn, "#e5e7eb", 14)
+        pm_125 = icon.pixmap(QSize(14, 14), 1.25, QIcon.Mode.Normal, QIcon.State.Off)
+        pm_200 = icon.pixmap(QSize(14, 14), 2.0, QIcon.Mode.Normal, QIcon.State.Off)
+        assert pm_125.width() == 18 and pm_125.height() == 18
+        assert abs(pm_125.devicePixelRatio() - 1.25) < 1e-3
+        assert pm_200.width() == 28 and pm_200.height() == 28
+        assert abs(pm_200.devicePixelRatio() - 2.0) < 1e-3
+
+
+def test_popup_textured_diagonal_wash() -> None:
+    from ui_popup import _get_wash_pixmap
+
+    _ensure_qapp()
+    assert _get_wash_pixmap("error", 690, 524, False) is None
+    w_nearby = _get_wash_pixmap("nearby", 690, 524, False)
+    w_alert = _get_wash_pixmap("alert", 690, 524, False)
+    assert w_nearby is not None and not w_nearby.isNull()
+    assert w_alert is not None and not w_alert.isNull()
+
+    img_n = w_nearby.toImage()
+    img_a = w_alert.toImage()
+    assert img_n != img_a
+
+    # Lower-left sweep extending rightward along bottom; TL, TR, and BR completely clean
+    bl_n = img_n.pixelColor(24, img_n.height() - 24)
+    bc_n = img_n.pixelColor(int(img_n.width() * 0.42), img_n.height() - 24)
+    tl_n = img_n.pixelColor(24, 24)
+    tr_n = img_n.pixelColor(img_n.width() - 24, 24)
+    br_n = img_n.pixelColor(img_n.width() - 24, img_n.height() - 24)
+    assert bl_n.alpha() > 60
+    assert bc_n.alpha() > 20
+    assert tl_n.alpha() == 0
+    assert tr_n.alpha() == 0
+    assert br_n.alpha() == 0
+    assert bl_n.red() > bl_n.blue() and bl_n.green() > bl_n.blue()  # warm yellow
+
+    bl_a = img_a.pixelColor(24, img_a.height() - 24)
+    bc_a = img_a.pixelColor(int(img_a.width() * 0.42), img_a.height() - 24)
+    tl_a = img_a.pixelColor(24, 24)
+    tr_a = img_a.pixelColor(img_a.width() - 24, 24)
+    br_a = img_a.pixelColor(img_a.width() - 24, img_a.height() - 24)
+    assert bl_a.alpha() > 60
+    assert bc_a.alpha() > 20
+    assert tl_a.alpha() == 0
+    assert tr_a.alpha() == 0
+    assert br_a.alpha() == 0
+    assert bl_a.red() > bl_a.green() + 60 and bl_a.red() > bl_a.blue() + 60  # red
