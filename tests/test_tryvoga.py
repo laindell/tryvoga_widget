@@ -29,7 +29,9 @@ from regions import (
     NEIGHBORS,
     REGION_BY_ID,
     REGIONS,
+    load_country_borders,
     load_map_geometry,
+    load_neighbor_regions,
     normalize_region_name,
     resolve_region_by_coords,
 )
@@ -333,3 +335,87 @@ def test_render_vertical_tile_and_compact_pill(tmp_path: Path) -> None:
     pm = pill.grab()
     assert pm.width() == 172 and pm.height() == 28
     assert pm.save(str(tmp_path / "compact_28.png"))
+
+
+def test_neighbor_country_regions_loaded_and_no_crimea_overlap() -> None:
+    nbs = load_neighbor_regions()
+    assert len(nbs) >= 100
+    countries = {n.country_iso for n in nbs}
+    assert countries == {"POL", "SVK", "HUN", "ROU", "MDA", "BLR", "RUS"}
+    depths = {n.depth for n in nbs}
+    assert depths == {1, 2, 3}
+    # Ensure Crimea / Sevastopol are never misattributed to any neighbor country
+    for n in nbs:
+        low = n.name.lower()
+        assert "крим" not in low and "crimea" not in low
+        assert "севастополь" not in low and "sevastopol" not in low
+    foreign_b, ukr_b = load_country_borders()
+    assert len(foreign_b) >= 7
+    assert len(ukr_b) >= 1
+
+
+def test_map_zoom_pan_and_hit_test(tmp_path: Path) -> None:
+    from PyQt6.QtCore import QRectF
+    from map_renderer import UkraineMapProjection, hit_test_region
+
+    _ensure_qapp()
+    rect = QRectF(1.0, 1.0, 656.0, 360.0)
+    p_base = UkraineMapProjection(rect, padding=2.0, include_neighbors=True)
+    p_out = UkraineMapProjection(rect, padding=2.0, include_neighbors=True, zoom=0.65)
+    p_in = UkraineMapProjection(rect, padding=2.0, include_neighbors=True, zoom=2.2, pan_x=24.0, pan_y=-16.0)
+    assert abs(p_out.scale - p_base.scale * 0.65) < 1e-6
+    assert abs(p_in.scale - p_base.scale * 2.2) < 1e-6
+
+    p_hit = UkraineMapProjection(rect, padding=2.0, include_neighbors=True, zoom=2.0, pan_x=35.0, pan_y=-20.0)
+    rivne_pt = p_hit.project(REGION_BY_ID["rivne"].lon, REGION_BY_ID["rivne"].lat)
+    kyiv_pt = p_hit.project(REGION_BY_ID["kyiv_city"].lon, REGION_BY_ID["kyiv_city"].lat)
+    assert (
+        hit_test_region(rivne_pt, rect, padding=2.0, include_neighbors=True, zoom=2.0, pan_x=35.0, pan_y=-20.0)
+        == "rivne"
+    )
+    assert (
+        hit_test_region(kyiv_pt, rect, padding=2.0, include_neighbors=True, zoom=2.0, pan_x=35.0, pan_y=-20.0)
+        == "kyiv_city"
+    )
+
+    snap = parse_ubilling_payload(SAMPLE_UBILLING_PAYLOAD)
+    st = evaluate_region_status("rivne", snap)
+    popup = AlertMapPopup()
+    popup.update_state(
+        st,
+        snap.alerts,
+        snap.changed_at,
+        snap.fetched_at,
+        auto_geo=True,
+        detected_city="Varash",
+        geo_note="",
+        demo_mode="",
+        offset_x=6,
+        sound_enabled=False,
+        autostart=False,
+        appearance=TaskbarAppearance(bg_rgb=(0, 0, 0), is_light=False, source_label="test"),
+        popup_theme="dark",
+    )
+    mw = popup.map_widget
+    assert mw.btn_zoom_reset.isHidden()
+
+    mw.zoom_in()
+    assert mw._zoom > 1.0
+    assert not mw.btn_zoom_reset.isHidden()
+    assert popup.grab().save(str(tmp_path / "map_zoom_in.png"))
+
+    mw.set_zoom(0.7)
+    assert abs(mw._zoom - 0.7) < 1e-4
+    assert not mw.btn_zoom_reset.isHidden()
+    assert popup.grab().save(str(tmp_path / "map_zoom_out.png"))
+
+    mw.zoom_out()
+    assert mw._zoom >= 0.65
+
+    mw.set_zoom(2.0)
+    assert abs(mw._zoom - 2.0) < 1e-4
+
+    mw.reset_view()
+    assert abs(mw._zoom - 1.0) < 1e-4
+    assert mw._pan_x == 0.0 and mw._pan_y == 0.0
+    assert mw.btn_zoom_reset.isHidden()

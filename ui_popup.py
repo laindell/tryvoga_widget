@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Dict, Optional
 
-from PyQt6.QtCore import QEvent, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QCursor, QFont, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -28,7 +28,13 @@ from icons import (
     draw_sliders,
     make_icon,
 )
-from map_renderer import draw_ukraine_map, hit_test_region
+from map_renderer import (
+    MAX_MAP_ZOOM,
+    MIN_MAP_ZOOM,
+    draw_ukraine_map,
+    hit_test_neighbor,
+    hit_test_region,
+)
 from regions import NEIGHBORS, REGION_BY_ID, sorted_regions_for_ui
 from theme_sync import TaskbarAppearance
 
@@ -240,6 +246,12 @@ QPushButton:hover {{ background-color: {surf.ctrl_hover_css}; border-color: rgba
 QPushButton:checked {{ background-color: rgba(19,115,51,0.14); border-color: #137333; color: #0f5223; }}
 QPushButton#segBtn {{ padding: 3px 9px; font-size: 8pt; border-radius: 6px; }}
 QPushButton#segBtn:checked {{ background-color: #171717; border-color: #171717; color: #ffffff; }}
+QPushButton#mapZoomBtn {{
+    background-color: rgba(255,255,255,0.82); color: #1f2937;
+    border: 1px solid rgba(0,0,0,0.16); border-radius: 6px;
+    padding: 0px; font-family: "Segoe UI"; font-size: 10pt; font-weight: 600;
+}}
+QPushButton#mapZoomBtn:hover {{ background-color: rgba(255,255,255,0.96); border-color: rgba(0,0,0,0.28); }}
 QPushButton#btnClose {{ background: transparent; border: none; border-radius: 6px; padding: 4px; }}
 QPushButton#btnClose:hover {{ background-color: rgba(0,0,0,0.08); }}
 QPushButton#btnQuit {{ background-color: rgba(196,43,28,0.12); border-color: rgba(196,43,28,0.34); color: #9e2419; }}
@@ -271,6 +283,12 @@ QPushButton:hover {{ background-color: {surf.ctrl_hover_css}; border-color: rgba
 QPushButton:checked {{ background-color: rgba(33,54,46,0.88); border-color: #56c288; color: #eafaf1; }}
 QPushButton#segBtn {{ padding: 3px 9px; font-size: 8pt; border-radius: 6px; }}
 QPushButton#segBtn:checked {{ background-color: rgba(255,255,255,0.18); border-color: rgba(255,255,255,0.34); color: #ffffff; }}
+QPushButton#mapZoomBtn {{
+    background-color: rgba(24,26,32,0.78); color: #e5e7eb;
+    border: 1px solid rgba(255,255,255,0.16); border-radius: 6px;
+    padding: 0px; font-family: "Segoe UI"; font-size: 10pt; font-weight: 600;
+}}
+QPushButton#mapZoomBtn:hover {{ background-color: rgba(42,45,54,0.92); border-color: rgba(255,255,255,0.30); }}
 QPushButton#btnClose {{ background: transparent; border: none; border-radius: 6px; padding: 4px; }}
 QPushButton#btnClose:hover {{ background-color: rgba(255,255,255,0.12); }}
 QPushButton#btnQuit {{ background-color: rgba(184,57,50,0.28); border-color: rgba(255,123,114,0.38); color: #ffbdb8; }}
@@ -294,7 +312,115 @@ class UkraineMapWidget(QWidget):
         self._changed_at: Dict[str, str] = {}
         self._selected_region_id: str = "kyiv_city"
         self._hovered_region_id: Optional[str] = None
+        self._hovered_neighbor_id: Optional[str] = None
         self._surface = resolve_popup_surface("dark", TaskbarAppearance())
+
+        self._zoom: float = 1.0
+        self._pan_x: float = 0.0
+        self._pan_y: float = 0.0
+        self._drag_active: bool = False
+        self._drag_moved: bool = False
+        self._drag_start = QPointF()
+        self._drag_last = QPointF()
+
+        self.btn_zoom_reset = QPushButton("100%", self)
+        self.btn_zoom_reset.setObjectName("mapZoomBtn")
+        self.btn_zoom_reset.setFixedHeight(26)
+        self.btn_zoom_reset.setToolTip("Скинути масштаб (100%)")
+        self.btn_zoom_reset.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_zoom_reset.clicked.connect(self.reset_view)
+        rf = QFont("Cascadia Mono")
+        rf.setPixelSize(10)
+        rf.setWeight(QFont.Weight.Medium)
+        self.btn_zoom_reset.setFont(rf)
+        self.btn_zoom_reset.setVisible(False)
+
+        self.btn_zoom_out = QPushButton("\u2212", self)
+        self.btn_zoom_out.setObjectName("mapZoomBtn")
+        self.btn_zoom_out.setFixedSize(26, 26)
+        self.btn_zoom_out.setToolTip("Віддалити (−)")
+        self.btn_zoom_out.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_zoom_out.clicked.connect(self.zoom_out)
+
+        self.btn_zoom_in = QPushButton("+", self)
+        self.btn_zoom_in.setObjectName("mapZoomBtn")
+        self.btn_zoom_in.setFixedSize(26, 26)
+        self.btn_zoom_in.setToolTip("Приблизити (+)")
+        self.btn_zoom_in.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_zoom_in.clicked.connect(self.zoom_in)
+
+        self._position_zoom_controls()
+
+    def _position_zoom_controls(self) -> None:
+        margin = 10
+        gap = 4
+        y = max(margin, self.height() - margin - 26)
+        x = self.width() - margin - 26
+        self.btn_zoom_in.move(x, y)
+        x -= 26 + gap
+        self.btn_zoom_out.move(x, y)
+        if self.btn_zoom_reset.isVisible():
+            rw = 44
+            self.btn_zoom_reset.setFixedWidth(rw)
+            x -= rw + gap
+            self.btn_zoom_reset.move(x, y)
+            self.btn_zoom_reset.raise_()
+        self.btn_zoom_out.raise_()
+        self.btn_zoom_in.raise_()
+
+    def _sync_zoom_controls(self) -> None:
+        modified = abs(self._zoom - 1.0) > 0.02 or abs(self._pan_x) > 2.0 or abs(self._pan_y) > 2.0
+        self.btn_zoom_reset.setText(f"{round(self._zoom * 100)}%")
+        self.btn_zoom_reset.setVisible(modified)
+        self._position_zoom_controls()
+
+    def _clamp_pan(self) -> None:
+        mrect = self._map_rect()
+        lim_x = mrect.width() * (0.28 + 0.42 * max(0.0, self._zoom - MIN_MAP_ZOOM))
+        lim_y = mrect.height() * (0.28 + 0.42 * max(0.0, self._zoom - MIN_MAP_ZOOM))
+        self._pan_x = max(-lim_x, min(lim_x, self._pan_x))
+        self._pan_y = max(-lim_y, min(lim_y, self._pan_y))
+
+    def set_zoom(self, new_zoom: float, anchor: Optional[QPointF] = None) -> None:
+        clamped = max(MIN_MAP_ZOOM, min(MAX_MAP_ZOOM, float(new_zoom)))
+        if abs(clamped - self._zoom) < 1e-4:
+            return
+        pt = anchor if anchor is not None else self._map_rect().center()
+        c = self._map_rect().center()
+        ratio = clamped / self._zoom
+        self._pan_x = (pt.x() - c.x()) - (pt.x() - c.x() - self._pan_x) * ratio
+        self._pan_y = (pt.y() - c.y()) - (pt.y() - c.y() - self._pan_y) * ratio
+        self._zoom = clamped
+        self._clamp_pan()
+        self._sync_zoom_controls()
+        self.update()
+
+    def zoom_in(self) -> None:
+        self.set_zoom(self._zoom * 1.25)
+
+    def zoom_out(self) -> None:
+        self.set_zoom(self._zoom / 1.25)
+
+    def reset_view(self) -> None:
+        self._zoom = 1.0
+        self._pan_x = 0.0
+        self._pan_y = 0.0
+        self._sync_zoom_controls()
+        self.update()
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._position_zoom_controls()
+
+    def wheelEvent(self, event) -> None:  # type: ignore[override]
+        dy = event.angleDelta().y()
+        if dy == 0:
+            event.ignore()
+            return
+        factor = 1.18 ** (dy / 120.0)
+        self.set_zoom(self._zoom * factor, anchor=event.position())
+        QToolTip.hideText()
+        event.accept()
 
     def update_data(
         self,
@@ -311,14 +437,56 @@ class UkraineMapWidget(QWidget):
         self.update()
 
     def _map_rect(self) -> QRectF:
-        return QRectF(self.rect()).adjusted(8, 6, -8, -6)
+        return QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
 
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
-        rid = hit_test_region(event.position(), self._map_rect(), padding=8.0)
-        if rid != self._hovered_region_id:
+        pos = event.position()
+        if self._drag_active and (event.buttons() & Qt.MouseButton.LeftButton):
+            dist = ((pos.x() - self._drag_start.x()) ** 2 + (pos.y() - self._drag_start.y()) ** 2) ** 0.5
+            if not self._drag_moved and dist >= 5.0:
+                self._drag_moved = True
+                self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
+            if self._drag_moved:
+                self._pan_x += pos.x() - self._drag_last.x()
+                self._pan_y += pos.y() - self._drag_last.y()
+                self._clamp_pan()
+                self._sync_zoom_controls()
+                QToolTip.hideText()
+                self.update()
+            self._drag_last = pos
+            event.accept()
+            return
+
+        mrect = self._map_rect()
+        rid = hit_test_region(
+            pos,
+            mrect,
+            padding=2.0,
+            include_neighbors=True,
+            zoom=self._zoom,
+            pan_x=self._pan_x,
+            pan_y=self._pan_y,
+        )
+        nb = (
+            None
+            if rid
+            else hit_test_neighbor(
+                pos,
+                mrect,
+                padding=2.0,
+                zoom=self._zoom,
+                pan_x=self._pan_x,
+                pan_y=self._pan_y,
+            )
+        )
+        nb_id = nb.id if nb else None
+
+        if rid != self._hovered_region_id or nb_id != self._hovered_neighbor_id:
             self._hovered_region_id = rid
+            self._hovered_neighbor_id = nb_id
             self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor) if rid else QCursor(Qt.CursorShape.ArrowCursor))
             self.update()
+
         if rid:
             info = REGION_BY_ID[rid]
             if self._alerts.get(rid, False):
@@ -333,25 +501,54 @@ class UkraineMapWidget(QWidget):
                     tip = f"{info.name_uk}\nТривоги немає"
             tip += "\nКлік — обрати як мій регіон"
             QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+        elif nb:
+            QToolTip.showText(event.globalPosition().toPoint(), f"{nb.country_uk}\n{nb.name}", self)
         else:
             QToolTip.hideText()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
-        if self._hovered_region_id is not None:
+        if self._hovered_region_id is not None or self._hovered_neighbor_id is not None:
             self._hovered_region_id = None
+            self._hovered_neighbor_id = None
             self.update()
         QToolTip.hideText()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
-            rid = hit_test_region(event.position(), self._map_rect(), padding=8.0)
-            if rid:
-                self.region_clicked.emit(rid)
-                event.accept()
-                return
+            self._drag_active = True
+            self._drag_moved = False
+            self._drag_start = event.position()
+            self._drag_last = event.position()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self.reset_view()
+            event.accept()
+            return
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_active:
+            was_drag = self._drag_moved
+            self._drag_active = False
+            self._drag_moved = False
+            rid = hit_test_region(
+                event.position(),
+                self._map_rect(),
+                padding=2.0,
+                include_neighbors=True,
+                zoom=self._zoom,
+                pan_x=self._pan_x,
+                pan_y=self._pan_y,
+            )
+            self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor) if rid else QCursor(Qt.CursorShape.ArrowCursor))
+            if not was_drag and rid:
+                self.region_clicked.emit(rid)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         p = QPainter(self)
@@ -370,8 +567,14 @@ class UkraineMapWidget(QWidget):
             hovered_region_id=self._hovered_region_id,
             is_mini=False,
             light_mode=self._surface.is_light,
-            padding=8.0,
+            padding=2.0,
             show_labels=True,
+            include_neighbors=True,
+            hovered_neighbor_id=self._hovered_neighbor_id,
+            clip_radius=7.5,
+            zoom=self._zoom,
+            pan_x=self._pan_x,
+            pan_y=self._pan_y,
         )
         p.end()
 
@@ -836,8 +1039,21 @@ class AlertMapPopup(QWidget):
         super().changeEvent(event)
 
     def keyPressEvent(self, event) -> None:  # type: ignore[override]
-        if event.key() == Qt.Key.Key_Escape:
+        key = event.key()
+        if key == Qt.Key.Key_Escape:
             self.hide_popup()
+            return
+        if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+            self.map_widget.zoom_in()
+            event.accept()
+            return
+        if key == Qt.Key.Key_Minus:
+            self.map_widget.zoom_out()
+            event.accept()
+            return
+        if key == Qt.Key.Key_0:
+            self.map_widget.reset_view()
+            event.accept()
             return
         super().keyPressEvent(event)
 

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 DATA_PATH = Path(__file__).resolve().parent / "data" / "ukraine_oblasts.json"
+NEIGHBOR_DATA_PATH = Path(__file__).resolve().parent / "data" / "neighbor_regions.json"
 
 
 @dataclass(frozen=True)
@@ -361,7 +362,77 @@ class MapGeometry:
     polygons: Dict[str, List[List[Tuple[float, float]]]]  # region_id -> list of rings of (lon, lat)
 
 
+@dataclass(frozen=True)
+class NeighborRegion:
+    id: str
+    country_iso: str
+    country_uk: str
+    name: str
+    depth: int
+    lat: float
+    lon: float
+    rings: List[List[Tuple[float, float]]]
+
+
 _CACHED_GEOMETRY: Optional[MapGeometry] = None
+_CACHED_NEIGHBORS: Optional[List[NeighborRegion]] = None
+_CACHED_COUNTRY_BORDERS: Optional[Tuple[List[List[Tuple[float, float]]], List[List[Tuple[float, float]]]]] = None
+
+
+def load_neighbor_regions() -> List[NeighborRegion]:
+    """Load and cache bundled neighboring-country ADM1 regions (2-3 regions deep)."""
+    global _CACHED_NEIGHBORS
+    if _CACHED_NEIGHBORS is not None:
+        return _CACHED_NEIGHBORS
+    if not NEIGHBOR_DATA_PATH.exists():
+        _CACHED_NEIGHBORS = []
+        return _CACHED_NEIGHBORS
+    with NEIGHBOR_DATA_PATH.open("r", encoding="utf-8") as f:
+        raw = json.load(f)
+    out: List[NeighborRegion] = []
+    for item in raw.get("regions", []):
+        rings = [[(float(pt[0]), float(pt[1])) for pt in ring] for ring in item.get("rings", [])]
+        if not rings:
+            continue
+        out.append(
+            NeighborRegion(
+                id=str(item["id"]),
+                country_iso=str(item["country_iso"]),
+                country_uk=str(item["country_uk"]),
+                name=str(item["name"]),
+                depth=int(item.get("depth", 1)),
+                lat=float(item.get("lat", 0.0)),
+                lon=float(item.get("lon", 0.0)),
+                rings=rings,
+            )
+        )
+    _CACHED_NEIGHBORS = out
+    return _CACHED_NEIGHBORS
+
+
+def load_country_borders() -> Tuple[List[List[Tuple[float, float]]], List[List[Tuple[float, float]]]]:
+    """Return cached (foreign_country_rings, ukraine_country_rings) from neighbor_regions.json."""
+    global _CACHED_COUNTRY_BORDERS
+    if _CACHED_COUNTRY_BORDERS is not None:
+        return _CACHED_COUNTRY_BORDERS
+    if not NEIGHBOR_DATA_PATH.exists():
+        _CACHED_COUNTRY_BORDERS = ([], [])
+        return _CACHED_COUNTRY_BORDERS
+    with NEIGHBOR_DATA_PATH.open("r", encoding="utf-8") as f:
+        raw = json.load(f)
+    cb = raw.get("country_borders") or {}
+    foreign = [
+        [(float(pt[0]), float(pt[1])) for pt in ring]
+        for ring in cb.get("foreign", [])
+        if isinstance(ring, list) and len(ring) >= 3
+    ]
+    ukraine = [
+        [(float(pt[0]), float(pt[1])) for pt in ring]
+        for ring in cb.get("ukraine", [])
+        if isinstance(ring, list) and len(ring) >= 3
+    ]
+    _CACHED_COUNTRY_BORDERS = (foreign, ukraine)
+    return _CACHED_COUNTRY_BORDERS
 
 
 def load_map_geometry() -> MapGeometry:
