@@ -1,0 +1,186 @@
+use std::collections::HashMap;
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+};
+
+use crate::api::{AlertLevel, RegionStatus, SimpleDateTime};
+use crate::d2d::{rectf, D2dContext, LayeredSurface};
+use crate::map_renderer::draw_ukraine_map;
+use crate::regions::region_by_id;
+use crate::taskbar::TaskbarLayout;
+use crate::theme_sync::{Rgba, TaskbarAppearance};
+use windows::Win32::Foundation::HWND;
+
+pub struct PillRenderer {
+    pub surface: LayeredSurface,
+}
+
+impl PillRenderer {
+    pub fn new() -> Self {
+        Self {
+            surface: LayeredSurface::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        d2d: &D2dContext,
+        hwnd: HWND,
+        layout: &TaskbarLayout,
+        status: &RegionStatus,
+        alerts: &HashMap<&'static str, bool>,
+        fetched_at: Option<SimpleDateTime>,
+        appearance: &TaskbarAppearance,
+        collapsed: bool,
+        hovered: bool,
+    ) {
+        let (px, py, pw, ph) = layout.to_phys(layout.pill_log);
+        if !self.surface.ensure(pw, ph) {
+            return;
+        }
+        if !self.surface.begin_draw(d2d, layout.dpr) {
+            return;
+        }
+
+        let lw = layout.pill_log.w as f32;
+        let lh = layout.pill_log.h as f32;
+        let r = rectf(0.8, 0.8, lw - 1.6, lh - 1.6);
+        let is_light = appearance.is_light;
+
+        let line_col = match status.level {
+            AlertLevel::Alert => {
+                if is_light { Rgba::hex(0xc42b1c, 1.0) } else { Rgba::hex(0xff5a52, 1.0) }
+            }
+            AlertLevel::Nearby => {
+                if is_light { Rgba::hex(0x8a5a00, 1.0) } else { Rgba::hex(0xf2c14e, 1.0) }
+            }
+            AlertLevel::Clear => {
+                if is_light { Rgba::hex(0x137333, 1.0) } else { Rgba::hex(0x56c288, 1.0) }
+            }
+            AlertLevel::Error => {
+                if is_light { Rgba::hex(0x737373, 1.0) } else { Rgba::hex(0x85858b, 1.0) }
+            }
+        };
+
+        // Borderless indicator: only subtle neutral hover wash, no colored outline or fill!
+        if hovered {
+            let hf = if is_light { Rgba::u8(0, 0, 0, 16) } else { Rgba::u8(255, 255, 255, 22) };
+            d2d.fill_rr(r, 6.0, hf);
+        }
+
+        if collapsed {
+            let bar = if layout.is_vertical {
+                let bw = (r.right - r.left - 14.0).max(16.0);
+                let bh = 3.5;
+                rectf((lw - bw) / 2.0, (lh - bh) / 2.0, bw, bh)
+            } else {
+                let bw = 3.5;
+                let bh = (r.bottom - r.top - 10.0).max(12.0);
+                rectf((lw - bw) / 2.0, (lh - bh) / 2.0, bw, bh)
+            };
+            d2d.fill_rr(bar, 1.75, line_col);
+            self.surface.end_draw_and_present(d2d, hwnd, px, py);
+            return;
+        }
+
+        let fg_pri = if is_light { Rgba::hex(0x171717, 1.0) } else { Rgba::hex(0xf3f3f3, 1.0) };
+        let fg_sub = match status.level {
+            AlertLevel::Alert => {
+                if is_light { Rgba::hex(0xc42b1c, 1.0) } else { Rgba::hex(0xff7b72, 1.0) }
+            }
+            AlertLevel::Nearby => {
+                if is_light { Rgba::hex(0x8a5a00, 1.0) } else { Rgba::hex(0xf5c451, 1.0) }
+            }
+            _ => {
+                if is_light { Rgba::hex(0x525252, 1.0) } else { Rgba::hex(0xb0b5bd, 1.0) }
+            }
+        };
+
+        let mut region_short = region_by_id(status.region_id)
+            .map(|i| i.short_name.to_string())
+            .unwrap_or_else(|| "Україна".to_string());
+
+        if layout.is_vertical {
+            d2d.fill_rr(rectf(r.left + 10.0, r.top + 2.0, (r.right - r.left) - 20.0, 2.8), 1.4, line_col);
+            let map_h = ((r.bottom - r.top) * 0.42).clamp(20.0, 28.0);
+            let map_rect = rectf(r.left + 4.0, r.top + 7.0, (r.right - r.left) - 8.0, map_h);
+            draw_ukraine_map(d2d, map_rect, alerts, status.region_id, None, None, true, is_light, 2.0, false, false, 1.0, 0.0, 0.0);
+
+            let tf = d2d.make_text_format("Segoe UI", 10.0, DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let ty = map_rect.bottom + 1.0;
+            d2d.draw_text(&region_short, &tf, rectf(r.left + 2.0, ty, (r.right - r.left) - 4.0, 14.0), fg_pri);
+
+            let st_txt = match status.level {
+                AlertLevel::Alert => {
+                    let t = status.duration_text.replace(" год ", "г ").replace(" хв", "хв");
+                    if t.is_empty() || t.chars().count() > 8 { "Тривога".to_string() } else { t }
+                }
+                AlertLevel::Nearby => "Поруч".to_string(),
+                AlertLevel::Clear => "Тихо".to_string(),
+                AlertLevel::Error => "...".to_string(),
+            };
+            let sw = if matches!(status.level, AlertLevel::Alert | AlertLevel::Nearby) { DWRITE_FONT_WEIGHT_MEDIUM } else { DWRITE_FONT_WEIGHT_NORMAL };
+            let sf = d2d.make_text_format("Segoe UI", 9.5, sw, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            d2d.draw_text(&st_txt, &sf, rectf(r.left + 2.0, ty + 14.0, (r.right - r.left) - 4.0, 13.0), fg_sub);
+
+            self.surface.end_draw_and_present(d2d, hwnd, px, py);
+            return;
+        }
+
+        // Horizontal borderless pill
+        d2d.fill_rr(rectf(r.left + 2.0, r.top + 6.0, 3.0, (r.bottom - r.top) - 12.0), 1.5, line_col);
+        let compact = (r.bottom - r.top) < 31.0;
+        let map_pv = if compact { 2.0 } else { 4.0 };
+        let map_rect = rectf(r.left + 9.0, r.top + map_pv, if compact { 40.0 } else { 42.0 }, (r.bottom - r.top) - 2.0 * map_pv);
+        draw_ukraine_map(d2d, map_rect, alerts, status.region_id, None, None, true, is_light, 2.0, false, false, 1.0, 0.0, 0.0);
+
+        if region_short.chars().count() > 9 {
+            region_short = format!("{}.", region_short.chars().take(8).collect::<String>());
+        }
+        let (top_text, sub_text) = match status.level {
+            AlertLevel::Alert => {
+                let top = if !status.duration_text.is_empty() {
+                    format!("{region_short} · {}", status.duration_text)
+                } else {
+                    region_short.clone()
+                };
+                (top, format!("Тривога ({})", status.total_active))
+            }
+            AlertLevel::Nearby => {
+                let top = format!("{region_short} · поруч");
+                let sub = if let Some(&first) = status.nearby_regions.first() {
+                    let n = region_by_id(first).map(|i| i.short_name).unwrap_or(first);
+                    if status.nearby_regions.len() > 1 {
+                        format!("{n} +{}", status.nearby_regions.len() - 1)
+                    } else {
+                        n.to_string()
+                    }
+                } else {
+                    "Сусідній регіон".to_string()
+                };
+                (top, sub)
+            }
+            AlertLevel::Clear => {
+                let top = format!("{region_short} · тихо");
+                let sub = fetched_at.map(|d| d.format_hhmm()).unwrap_or_else(|| "Спокійно".to_string());
+                (top, sub)
+            }
+            AlertLevel::Error => (region_short, "Оновлення".to_string()),
+        };
+
+        let tx = map_rect.right + 5.0;
+        let tw = (r.right - tx - 6.0).max(10.0);
+        let cy = lh / 2.0;
+
+        let tf = d2d.make_text_format("Segoe UI", if compact { 10.5 } else { 11.5 }, DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        d2d.draw_text(&top_text, &tf, rectf(tx, cy - if compact { 12.0 } else { 14.0 }, tw, if compact { 13.0 } else { 15.0 }), fg_pri);
+
+        let sw = if matches!(status.level, AlertLevel::Alert | AlertLevel::Nearby) { DWRITE_FONT_WEIGHT_MEDIUM } else { DWRITE_FONT_WEIGHT_NORMAL };
+        let sf = d2d.make_text_format("Segoe UI", if compact { 9.0 } else { 10.0 }, sw, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        d2d.draw_text(&sub_text, &sf, rectf(tx, cy + if compact { 0.0 } else { 1.0 }, tw, if compact { 11.0 } else { 13.0 }), fg_sub);
+
+        self.surface.end_draw_and_present(d2d, hwnd, px, py);
+    }
+}

@@ -1,0 +1,219 @@
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::SYSTEMTIME;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
+};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+
+pub const APP_NAME: &str = "TryvogaWidget";
+const RUN_REG_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const VALID_POPUP_THEMES: &[&str] = &["auto", "transparent", "dark", "light"];
+const MAX_LOG_BYTES: u64 = 512 * 1024;
+
+static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+pub fn get_app_data_dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData").join("Roaming")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join(APP_NAME);
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn get_config_path() -> PathBuf {
+    get_app_data_dir().join("config.json")
+}
+
+pub fn get_log_path() -> PathBuf {
+    get_app_data_dir().join("widget.log")
+}
+
+pub fn log_msg(level: &str, msg: &str) {
+    let lock = LOG_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().ok();
+    let path = get_log_path();
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let bak = get_app_data_dir().join("widget.log.1");
+            let _ = fs::rename(&path, bak);
+        }
+    }
+    let st: SYSTEMTIME = unsafe { GetLocalTime() };
+    let line = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} [{}] {}: {}\r\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, level, APP_NAME, msg
+    );
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+pub fn log_info(msg: &str) {
+    log_msg("INFO", msg);
+}
+
+pub fn log_warn(msg: &str) {
+    log_msg("WARNING", msg);
+}
+
+pub fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn default_region_id() -> String {
+    "kyiv_city".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_offset_x() -> i32 {
+    6
+}
+fn default_poll_sec() -> u32 {
+    15
+}
+fn default_popup_theme() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WidgetConfig {
+    #[serde(default = "default_region_id")]
+    pub region_id: String,
+    #[serde(default = "default_true")]
+    pub auto_geo: bool,
+    #[serde(default = "default_offset_x")]
+    pub offset_x: i32,
+    #[serde(default = "default_poll_sec")]
+    pub poll_interval_sec: u32,
+    #[serde(default)]
+    pub sound_enabled: bool,
+    #[serde(default)]
+    pub autostart: bool,
+    #[serde(default)]
+    pub detected_city: String,
+    #[serde(default = "default_popup_theme")]
+    pub popup_theme: String,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+impl Default for WidgetConfig {
+    fn default() -> Self {
+        Self {
+            region_id: default_region_id(),
+            auto_geo: true,
+            offset_x: 6,
+            poll_interval_sec: 15,
+            sound_enabled: false,
+            autostart: false,
+            detected_city: String::new(),
+            popup_theme: "auto".to_string(),
+            collapsed: false,
+        }
+    }
+}
+
+impl WidgetConfig {
+    pub fn load() -> Self {
+        let path = get_config_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(mut cfg) => {
+                cfg.sanitize();
+                cfg
+            }
+            Err(e) => {
+                log_warn(&format!("Failed to parse config ({e}); using defaults"));
+                Self::default()
+            }
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.offset_x = self.offset_x.clamp(-400, 1200);
+        self.poll_interval_sec = self.poll_interval_sec.clamp(5, 300);
+        if !VALID_POPUP_THEMES.contains(&self.popup_theme.as_str()) {
+            self.popup_theme = "auto".to_string();
+        }
+    }
+
+    pub fn save(&self) {
+        let path = get_config_path();
+        let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let tmp = dir.join("cfg_tmp.json");
+        match serde_json::to_string_pretty(self) {
+            Ok(data) => {
+                if fs::write(&tmp, data).is_ok() {
+                    let _ = fs::rename(&tmp, &path).or_else(|_| {
+                        let _ = fs::remove_file(&path);
+                        fs::rename(&tmp, &path)
+                    });
+                }
+            }
+            Err(e) => log_warn(&format!("Failed to serialize config: {e}")),
+        }
+    }
+}
+
+pub fn is_autostart_enabled() -> bool {
+    let sub = to_wide_null(RUN_REG_PATH);
+    let val = to_wide_null(APP_NAME);
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return false;
+        }
+        let mut kind = 0u32;
+        let mut size = 0u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val.as_ptr()),
+            None,
+            Some(&mut kind as *mut u32 as *mut _),
+            None,
+            Some(&mut size),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        ok
+    }
+}
+
+pub fn set_autostart(enabled: bool) -> bool {
+    let sub = to_wide_null(RUN_REG_PATH);
+    let val = to_wide_null(APP_NAME);
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), 0, KEY_SET_VALUE, &mut hkey).is_err() {
+            return false;
+        }
+        let ok = if enabled {
+            if let Ok(exe) = std::env::current_exe() {
+                let cmd = format!("\"{}\"", exe.display());
+                let wide = to_wide_null(&cmd);
+                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                RegSetValueExW(hkey, PCWSTR(val.as_ptr()), 0, REG_SZ, Some(bytes)).is_ok()
+            } else {
+                false
+            }
+        } else {
+            let _ = RegDeleteValueW(hkey, PCWSTR(val.as_ptr()));
+            true
+        };
+        let _ = RegCloseKey(hkey);
+        let _ = PWSTR::null();
+        ok
+    }
+}

@@ -1,0 +1,1224 @@
+#![windows_subsystem = "windows"]
+
+mod api;
+mod config;
+mod d2d;
+mod map_renderer;
+mod regions;
+mod taskbar;
+mod theme_sync;
+mod ui_pill;
+mod ui_popup;
+mod wash;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_SHIFT,
+};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
+    ShowWindow, TrackPopupMenuEx, TranslateMessage, CW_USEDEFAULT, HICON,
+    IDC_ARROW, IDC_HAND, IDC_SIZEALL, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE,
+    SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
+};
+
+use api::{
+    detect_geolocation, evaluate_region_status, fetch_alerts, AlertLevel, AlertSnapshot, GeoResult,
+};
+use config::{is_autostart_enabled, log_info, log_warn, set_autostart, to_wide_null, WidgetConfig};
+use d2d::D2dContext;
+use map_renderer::hit_test_region;
+use regions::{region_by_id, sorted_regions_for_ui};
+use taskbar::{
+    apply_no_activate_style, compute_popup_geometry, compute_taskbar_layout, enable_per_monitor_dpi,
+    ensure_topmost, get_pill_sample_point_phys, is_fullscreen_app_active, TaskbarLayout,
+};
+use theme_sync::{detect_taskbar_appearance, TaskbarAppearance};
+use ui_pill::PillRenderer;
+use ui_popup::{PopupHit, PopupLayout, PopupState, POPUP_WIDTH};
+
+const WM_ALERTS_READY: u32 = WM_APP + 1;
+const WM_GEO_READY: u32 = WM_APP + 2;
+const WM_TRAY_ICON: u32 = WM_APP + 3;
+
+const TIMER_POLL: usize = 1;
+const TIMER_MAINTAIN: usize = 2;
+const TIMER_THEME: usize = 3;
+const TIMER_TOPMOST: usize = 4;
+
+const MENU_OPEN: usize = 101;
+const MENU_COLLAPSE: usize = 102;
+const MENU_REFRESH: usize = 103;
+const MENU_GEO: usize = 104;
+const MENU_THEME_AUTO: usize = 110;
+const MENU_THEME_TRANS: usize = 111;
+const MENU_THEME_DARK: usize = 112;
+const MENU_THEME_LIGHT: usize = 113;
+const MENU_NUDGE_DEC: usize = 120;
+const MENU_NUDGE_INC: usize = 121;
+const MENU_POS_RESET: usize = 122;
+const MENU_AUTOSTART: usize = 130;
+const MENU_QUIT: usize = 140;
+const MENU_REGION_BASE: usize = 1000;
+
+static FETCH_BUSY: AtomicBool = AtomicBool::new(false);
+static GEO_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct AppState {
+    d2d: D2dContext,
+    pill_hwnd: HWND,
+    popup_hwnd: HWND,
+    cfg: WidgetConfig,
+    layout: TaskbarLayout,
+    appearance: TaskbarAppearance,
+    snapshot: Option<AlertSnapshot>,
+    geo_note: String,
+    last_level: Option<AlertLevel>,
+    last_popup_close: Instant,
+    menu_open: bool,
+    pill_hovered: bool,
+    pill_dragging: bool,
+    pill_drag_start_pos: i32,
+    pill_drag_start_off: i32,
+    pill_drag_moved: bool,
+    pill_renderer: PillRenderer,
+    popup: PopupState,
+    alert_rx: mpsc::Receiver<AlertSnapshot>,
+    alert_tx: mpsc::Sender<AlertSnapshot>,
+    geo_rx: mpsc::Receiver<GeoResult>,
+    geo_tx: mpsc::Sender<GeoResult>,
+    tray_icon: HICON,
+    tray_level: Option<AlertLevel>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
+    APP.with(|cell| {
+        let mut borrow = cell.try_borrow_mut().ok()?;
+        borrow.as_mut().map(f)
+    })
+}
+
+fn trim_working_set() {
+    unsafe {
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+fn create_tray_dot_icon(level: AlertLevel) -> HICON {
+    let col: [u8; 3] = match level {
+        AlertLevel::Alert => [0x52, 0x5a, 0xff],  // BGR for #ff5a52
+        AlertLevel::Nearby => [0x4e, 0xc1, 0xf2], // BGR for #f2c14e
+        AlertLevel::Clear => [0x88, 0xc2, 0x56],  // BGR for #56c288
+        AlertLevel::Error => [0x8b, 0x85, 0x85],
+    };
+    let mut xor_bits = [0u8; 16 * 16 * 4];
+    let mut and_mask = [0xFFu8; 16 * 2];
+    for y in 0..16 {
+        for x in 0..16 {
+            let dx = x as f32 - 7.5;
+            let dy = y as f32 - 7.5;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d <= 6.2 {
+                let i = (y * 16 + x) * 4;
+                xor_bits[i] = col[0];
+                xor_bits[i + 1] = col[1];
+                xor_bits[i + 2] = col[2];
+                xor_bits[i + 3] = 255;
+                let byte = y * 2 + (x / 8);
+                let bit = 7 - (x % 8);
+                and_mask[byte] &= !(1u8 << bit);
+            }
+        }
+    }
+    unsafe {
+        CreateIcon(None, 16, 16, 1, 32, and_mask.as_ptr(), xor_bits.as_ptr()).unwrap_or_default()
+    }
+}
+
+fn update_tray_icon(app: &mut AppState, level: AlertLevel, tip: &str, add: bool) {
+    if !add && app.tray_level == Some(level) {
+        return;
+    }
+    let new_icon = create_tray_dot_icon(level);
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: app.pill_hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAY_ICON,
+        hIcon: new_icon,
+        ..Default::default()
+    };
+    let wide: Vec<u16> = tip.encode_utf16().take(127).collect();
+    nid.szTip[..wide.len()].copy_from_slice(&wide);
+    unsafe {
+        let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid);
+        if !app.tray_icon.0.is_null() {
+            let _ = DestroyIcon(app.tray_icon);
+        }
+    }
+    app.tray_icon = new_icon;
+    app.tray_level = Some(level);
+}
+
+fn remove_tray_icon(app: &mut AppState) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: app.pill_hwnd,
+        uID: 1,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        if !app.tray_icon.0.is_null() {
+            let _ = DestroyIcon(app.tray_icon);
+            app.tray_icon = HICON::default();
+        }
+    }
+}
+
+fn render_pill(app: &mut AppState) {
+    let status = evaluate_region_status(&app.cfg.region_id, app.snapshot.as_ref(), None);
+    let empty = HashMap::new();
+    let alerts = app.snapshot.as_ref().map(|s| &s.alerts).unwrap_or(&empty);
+    let fetched = app.snapshot.as_ref().and_then(|s| s.fetched_at);
+    app.pill_renderer.render(
+        &app.d2d,
+        app.pill_hwnd,
+        &app.layout,
+        &status,
+        alerts,
+        fetched,
+        &app.appearance,
+        app.cfg.collapsed,
+        app.pill_hovered,
+    );
+    let tip = match status.level {
+        AlertLevel::Alert => format!("Тривога: {}", region_by_id(status.region_id).map(|r| r.name_uk).unwrap_or("")),
+        AlertLevel::Nearby => format!("Поруч тривога: {}", region_by_id(status.region_id).map(|r| r.name_uk).unwrap_or("")),
+        AlertLevel::Clear => format!("Спокійно: {}", region_by_id(status.region_id).map(|r| r.name_uk).unwrap_or("")),
+        AlertLevel::Error => "Віджет Тривога".to_string(),
+    };
+    update_tray_icon(app, status.level, &tip, false);
+}
+
+fn render_popup(app: &mut AppState) {
+    if !app.popup.visible {
+        return;
+    }
+    let lay = PopupLayout::compute(app.popup.drawer_open, app.popup.show_zoom_reset());
+    let pop_log = compute_popup_geometry(&app.layout, POPUP_WIDTH, lay.h as i32);
+    let status = evaluate_region_status(&app.cfg.region_id, app.snapshot.as_ref(), None);
+    let empty_a = HashMap::new();
+    let empty_c = HashMap::new();
+    let alerts = app.snapshot.as_ref().map(|s| &s.alerts).unwrap_or(&empty_a);
+    let changed = app.snapshot.as_ref().map(|s| &s.changed_at).unwrap_or(&empty_c);
+    let fetched = app.snapshot.as_ref().and_then(|s| s.fetched_at);
+    app.popup.render(
+        &app.d2d,
+        app.popup_hwnd,
+        pop_log,
+        app.layout.dpr,
+        app.layout.mon_origin_phys,
+        &status,
+        alerts,
+        changed,
+        fetched,
+        &app.cfg,
+        &app.appearance,
+        &app.geo_note,
+    );
+}
+
+fn render_all(app: &mut AppState) {
+    render_pill(app);
+    if app.popup.visible {
+        render_popup(app);
+    }
+}
+
+fn trigger_fetch(app: &AppState) {
+    if FETCH_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let tx = app.alert_tx.clone();
+    let hwnd_raw = app.pill_hwnd.0 as isize;
+    thread::spawn(move || {
+        let snap = fetch_alerts();
+        let _ = tx.send(snap);
+        FETCH_BUSY.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_ALERTS_READY, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+fn trigger_geo(app: &mut AppState) {
+    if GEO_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    app.geo_note = "Визначення...".to_string();
+    render_popup(app);
+    let tx = app.geo_tx.clone();
+    let hwnd_raw = app.pill_hwnd.0 as isize;
+    thread::spawn(move || {
+        let res = detect_geolocation();
+        let _ = tx.send(res);
+        GEO_BUSY.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_GEO_READY, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+fn request_close_popup() {
+    let hwnds = with_app(|app| {
+        if !app.popup.visible {
+            return None;
+        }
+        app.popup.visible = false;
+        app.last_popup_close = Instant::now();
+        app.popup.release_heavy_buffers();
+        Some((app.popup_hwnd, app.pill_hwnd))
+    })
+    .flatten();
+    if let Some((popup_hwnd, pill_hwnd)) = hwnds {
+        unsafe {
+            let _ = ShowWindow(popup_hwnd, SW_HIDE);
+        }
+        ensure_topmost(pill_hwnd);
+        trim_working_set();
+    }
+}
+
+fn request_toggle_popup() {
+    enum ToggleAction {
+        None,
+        Close(HWND, HWND),
+        Open(HWND),
+    }
+    let action = with_app(|app| {
+        if app.popup.visible {
+            app.popup.visible = false;
+            app.last_popup_close = Instant::now();
+            app.popup.release_heavy_buffers();
+            return ToggleAction::Close(app.popup_hwnd, app.pill_hwnd);
+        }
+        if app.last_popup_close.elapsed() < Duration::from_millis(240) {
+            return ToggleAction::None;
+        }
+        let (sx, sy, is_v) = get_pill_sample_point_phys(&app.layout);
+        app.appearance = detect_taskbar_appearance(sx, sy, is_v);
+        app.popup.visible = true;
+        render_popup(app);
+        ToggleAction::Open(app.popup_hwnd)
+    })
+    .unwrap_or(ToggleAction::None);
+
+    match action {
+        ToggleAction::None => {}
+        ToggleAction::Close(popup_hwnd, pill_hwnd) => {
+            unsafe {
+                let _ = ShowWindow(popup_hwnd, SW_HIDE);
+            }
+            ensure_topmost(pill_hwnd);
+            trim_working_set();
+        }
+        ToggleAction::Open(popup_hwnd) => {
+            unsafe {
+                let _ = ShowWindow(popup_hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(popup_hwnd);
+            }
+            ensure_topmost(popup_hwnd);
+        }
+    }
+}
+
+fn play_alert_sound() {
+    let w = to_wide_null("SystemExclamation");
+    unsafe {
+        let _ = PlaySoundW(PCWSTR(w.as_ptr()), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+    }
+}
+
+fn apply_action_menu_outside(cmd: usize) {
+    if cmd == MENU_OPEN {
+        request_toggle_popup();
+        return;
+    }
+    let quit_hwnd = with_app(|app| {
+        if cmd == MENU_QUIT {
+            return Some(app.pill_hwnd);
+        }
+        apply_action_menu(app, cmd);
+        None
+    })
+    .flatten();
+    if let Some(h) = quit_hwnd {
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    }
+}
+
+fn apply_action_menu(app: &mut AppState, cmd: usize) {
+    match cmd {
+        MENU_COLLAPSE => {
+            app.cfg.collapsed = !app.cfg.collapsed;
+            app.cfg.save();
+            app.layout = compute_taskbar_layout(app.cfg.offset_x, app.cfg.collapsed);
+            render_all(app);
+        }
+        MENU_REFRESH => trigger_fetch(app),
+        MENU_GEO => {
+            app.cfg.auto_geo = true;
+            app.cfg.save();
+            trigger_geo(app);
+        }
+        MENU_THEME_AUTO => { app.cfg.popup_theme = "auto".into(); app.cfg.save(); render_all(app); }
+        MENU_THEME_TRANS => { app.cfg.popup_theme = "transparent".into(); app.cfg.save(); render_all(app); }
+        MENU_THEME_DARK => { app.cfg.popup_theme = "dark".into(); app.cfg.save(); render_all(app); }
+        MENU_THEME_LIGHT => { app.cfg.popup_theme = "light".into(); app.cfg.save(); render_all(app); }
+        MENU_NUDGE_INC => {
+            app.cfg.offset_x = (app.cfg.offset_x + 10).clamp(-400, 1200);
+            app.cfg.save();
+            app.layout = compute_taskbar_layout(app.cfg.offset_x, app.cfg.collapsed);
+            render_all(app);
+        }
+        MENU_NUDGE_DEC => {
+            app.cfg.offset_x = (app.cfg.offset_x - 10).clamp(-400, 1200);
+            app.cfg.save();
+            app.layout = compute_taskbar_layout(app.cfg.offset_x, app.cfg.collapsed);
+            render_all(app);
+        }
+        MENU_POS_RESET => {
+            app.cfg.offset_x = 6;
+            app.cfg.save();
+            app.layout = compute_taskbar_layout(app.cfg.offset_x, app.cfg.collapsed);
+            render_all(app);
+        }
+        MENU_AUTOSTART => {
+            let next = !app.cfg.autostart;
+            if set_autostart(next) {
+                app.cfg.autostart = next;
+                app.cfg.save();
+                render_all(app);
+            }
+        }
+        MENU_QUIT => {}
+        c if c >= MENU_REGION_BASE => {
+            let idx = c - MENU_REGION_BASE;
+            let regs = sorted_regions_for_ui();
+            if let Some(r) = regs.get(idx) {
+                app.cfg.region_id = r.id.to_string();
+                app.cfg.auto_geo = false;
+                app.cfg.save();
+                app.geo_note.clear();
+                render_all(app);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn show_context_menu(owner: HWND) {
+    let info = with_app(|a| {
+        a.menu_open = true;
+        (a.cfg.collapsed, a.cfg.popup_theme.clone(), a.cfg.autostart, a.layout.is_vertical)
+    });
+    let Some((collapsed, theme, autostart, is_v)) = info else { return };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let add_item = |m, id, label: &str, checked: bool| {
+            let w = to_wide_null(label);
+            let flags = MF_STRING | if checked { MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(m, flags, id, PCWSTR(w.as_ptr()));
+        };
+        add_item(menu, MENU_OPEN, "Відкрити карту тривог", false);
+        add_item(menu, MENU_COLLAPSE, if collapsed { "Розгорнути віджет" } else { "Згорнути в лінію" }, false);
+        add_item(menu, MENU_REFRESH, "Оновити зараз", false);
+        add_item(menu, MENU_GEO, "Визначити за геолокацією", false);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        if let Ok(win_sub) = CreatePopupMenu() {
+            add_item(win_sub, MENU_THEME_AUTO, "Авто (під панель)", theme == "auto");
+            add_item(win_sub, MENU_THEME_TRANS, "Прозоре", theme == "transparent");
+            add_item(win_sub, MENU_THEME_DARK, "Темне", theme == "dark");
+            add_item(win_sub, MENU_THEME_LIGHT, "Світле", theme == "light");
+            let w = to_wide_null("Стиль вікна");
+            let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_POPUP, win_sub.0 as usize, PCWSTR(w.as_ptr()));
+        }
+        if let Ok(pos_sub) = CreatePopupMenu() {
+            if is_v {
+                add_item(pos_sub, MENU_NUDGE_INC, "Вище (-10 px)", false);
+                add_item(pos_sub, MENU_NUDGE_DEC, "Нижче (+10 px)", false);
+            } else {
+                add_item(pos_sub, MENU_NUDGE_INC, "Вліво (-10 px)", false);
+                add_item(pos_sub, MENU_NUDGE_DEC, "Вправо (+10 px)", false);
+            }
+            add_item(pos_sub, MENU_POS_RESET, "Скинути позицію", false);
+            let w = to_wide_null("Зсув на панелі завдань");
+            let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_POPUP, pos_sub.0 as usize, PCWSTR(w.as_ptr()));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        add_item(menu, MENU_AUTOSTART, "Автозапуск з Windows", autostart);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        add_item(menu, MENU_QUIT, "Вийти", false);
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(owner);
+        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN).0, pt.x, pt.y, owner, None);
+        let _ = DestroyMenu(menu);
+
+        with_app(|a| {
+            a.menu_open = false;
+        });
+        if cmd.0 > 0 {
+            apply_action_menu_outside(cmd.0 as usize);
+        }
+        if let Some(ph) = with_app(|a| a.pill_hwnd) {
+            ensure_topmost(ph);
+        }
+    }
+}
+
+fn show_region_dropdown(popup_hwnd: HWND, anchor_x_phys: i32, anchor_y_phys: i32) {
+    let cur_id = with_app(|a| {
+        a.menu_open = true;
+        a.cfg.region_id.clone()
+    });
+    let Some(cur_id) = cur_id else { return };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for (idx, reg) in sorted_regions_for_ui().iter().enumerate() {
+            let w = to_wide_null(reg.name_uk);
+            let flags = MF_STRING | if reg.id == cur_id { MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, MENU_REGION_BASE + idx, PCWSTR(w.as_ptr()));
+        }
+        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_LEFTALIGN).0, anchor_x_phys, anchor_y_phys, popup_hwnd, None);
+        let _ = DestroyMenu(menu);
+        with_app(|a| {
+            a.menu_open = false;
+        });
+        if cmd.0 >= MENU_REGION_BASE as i32 {
+            apply_action_menu_outside(cmd.0 as usize);
+        }
+        if let Some(ph) = with_app(|a| if a.popup.visible { Some(a.popup_hwnd) } else { None }).flatten() {
+            let _ = SetForegroundWindow(ph);
+        }
+    }
+}
+
+unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_ALERTS_READY => {
+            with_app(|a| {
+                while let Ok(snap) = a.alert_rx.try_recv() {
+                    let prev_level = a.last_level;
+                    let is_first = a.snapshot.is_none();
+                    let active_cnt = snap.alerts.values().filter(|&&v| v).count();
+                    let err_opt = snap.error.clone();
+                    a.snapshot = Some(snap);
+                    let st = evaluate_region_status(&a.cfg.region_id, a.snapshot.as_ref(), None);
+                    if is_first || err_opt.is_some() {
+                        if let Some(e) = err_opt {
+                            log_warn(&format!("Alert poll error: {e}"));
+                        } else {
+                            log_info(&format!("Alerts updated: {active_cnt} active"));
+                        }
+                    }
+                    if st.level == AlertLevel::Alert && prev_level != Some(AlertLevel::Alert) && a.cfg.sound_enabled {
+                        play_alert_sound();
+                    }
+                    a.last_level = Some(st.level);
+                    render_all(a);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_GEO_READY => {
+            with_app(|a| {
+                while let Ok(res) = a.geo_rx.try_recv() {
+                    if let Some(rid) = res.region_id {
+                        a.cfg.region_id = rid.to_string();
+                        a.cfg.detected_city = res.city.clone();
+                        a.cfg.save();
+                        a.geo_note.clear();
+                    } else if let Some(err) = res.error {
+                        a.geo_note = err;
+                    }
+                    render_all(a);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TRAY_ICON => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            if ev == WM_LBUTTONUP {
+                request_toggle_popup();
+            } else if ev == WM_RBUTTONUP {
+                show_context_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_POLL => {
+                    with_app(|a| trigger_fetch(a));
+                }
+                TIMER_TOPMOST => {
+                    with_app(|a| {
+                        if !a.menu_open {
+                            ensure_topmost(a.pill_hwnd);
+                        }
+                    });
+                }
+                TIMER_MAINTAIN => {
+                    with_app(|a| {
+                        let hide = !a.popup.visible && is_fullscreen_app_active(&[a.pill_hwnd, a.popup_hwnd]);
+                        if hide {
+                            let _ = ShowWindow(a.pill_hwnd, SW_HIDE);
+                            return;
+                        }
+                        let _ = ShowWindow(a.pill_hwnd, SW_SHOWNOACTIVATE);
+                        let new_layout = compute_taskbar_layout(a.cfg.offset_x, a.cfg.collapsed);
+                        if new_layout.pill_log != a.layout.pill_log || new_layout.edge != a.layout.edge || (new_layout.dpr - a.layout.dpr).abs() > 0.01 {
+                            a.layout = new_layout;
+                            render_all(a);
+                        }
+                        ensure_topmost(a.pill_hwnd);
+                    });
+                }
+                TIMER_THEME => {
+                    with_app(|a| {
+                        let (sx, sy, is_v) = get_pill_sample_point_phys(&a.layout);
+                        let new_app = detect_taskbar_appearance(sx, sy, is_v);
+                        if new_app != a.appearance {
+                            a.appearance = new_app;
+                            render_all(a);
+                        }
+                    });
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            with_app(|a| {
+                if a.pill_dragging {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let cur = if a.layout.is_vertical { pt.y } else { pt.x };
+                    let delta = ((cur - a.pill_drag_start_pos) as f32 / a.layout.dpr).round() as i32;
+                    if delta.abs() > 2 {
+                        a.pill_drag_moved = true;
+                    }
+                    a.cfg.offset_x = (a.pill_drag_start_off - delta).clamp(-400, 1200);
+                    a.layout = compute_taskbar_layout(a.cfg.offset_x, a.cfg.collapsed);
+                    render_all(a);
+                    return;
+                }
+                if !a.pill_hovered {
+                    a.pill_hovered = true;
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    render_pill(a);
+                }
+            });
+            LRESULT(0)
+        }
+        0x02A3 /* WM_MOUSELEAVE */ => {
+            with_app(|a| {
+                if a.pill_hovered {
+                    a.pill_hovered = false;
+                    render_pill(a);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            if shift {
+                with_app(|a| {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    a.pill_dragging = true;
+                    a.pill_drag_moved = false;
+                    a.pill_drag_start_pos = if a.layout.is_vertical { pt.y } else { pt.x };
+                    a.pill_drag_start_off = a.cfg.offset_x;
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+                });
+            } else {
+                request_toggle_popup();
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let should_toggle = with_app(|a| {
+                if a.pill_dragging {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                    a.pill_dragging = false;
+                    if a.pill_drag_moved {
+                        a.cfg.save();
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if should_toggle {
+                request_toggle_popup();
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONDOWN => {
+            with_app(|a| apply_action_menu(a, MENU_COLLAPSE));
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            show_context_menu(hwnd);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_POLL);
+            let _ = KillTimer(hwnd, TIMER_MAINTAIN);
+            let _ = KillTimer(hwnd, TIMER_THEME);
+            let _ = KillTimer(hwnd, TIMER_TOPMOST);
+            with_app(remove_tray_icon);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let mouse_xy = |lp: LPARAM, dpr: f32| -> (f32, f32) {
+        let x = (lp.0 & 0xFFFF) as i16 as f32 / dpr;
+        let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / dpr;
+        (x, y)
+    };
+
+    match msg {
+        WM_ACTIVATE => {
+            let active = (wparam.0 & 0xFFFF) != 0;
+            if !active {
+                let should_close = with_app(|a| !a.menu_open && a.popup.visible).unwrap_or(false);
+                if should_close {
+                    request_close_popup();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u32;
+            if vk == 0x1B /* VK_ESCAPE */ {
+                request_close_popup();
+            } else {
+                with_app(|a| match vk {
+                    0xBB /* VK_OEM_PLUS */ | 0x6B /* VK_ADD */ => {
+                        a.popup.set_zoom(a.popup.zoom * 1.25, None);
+                        render_popup(a);
+                    }
+                    0xBD /* VK_OEM_MINUS */ | 0x6D /* VK_SUBTRACT */ => {
+                        a.popup.set_zoom(a.popup.zoom / 1.25, None);
+                        render_popup(a);
+                    }
+                    0x30 /* '0' */ | 0x60 /* VK_NUMPAD0 */ => {
+                        a.popup.reset_view();
+                        render_popup(a);
+                    }
+                    _ => {}
+                });
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f64;
+            if delta.abs() > 0.0 {
+                with_app(|a| {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let mut r = windows::Win32::Foundation::RECT::default();
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut r);
+                    let lx = (pt.x - r.left) as f32 / a.layout.dpr;
+                    let ly = (pt.y - r.top) as f32 / a.layout.dpr;
+                    let factor = 1.18f64.powf(delta / 120.0);
+                    a.popup.set_zoom(a.popup.zoom * factor, Some((lx, ly)));
+                    render_popup(a);
+                });
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            with_app(|a| {
+                let (x, y) = mouse_xy(lparam, a.layout.dpr);
+                if a.popup.drag_active {
+                    let dist = ((x - a.popup.drag_start.0).powi(2) + (y - a.popup.drag_start.1).powi(2)).sqrt();
+                    if !a.popup.drag_moved && dist >= 5.0 {
+                        a.popup.drag_moved = true;
+                        if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(cur);
+                        }
+                    }
+                    if a.popup.drag_moved {
+                        a.popup.pan_x += (x - a.popup.drag_last.0) as f64;
+                        a.popup.pan_y += (y - a.popup.drag_last.1) as f64;
+                        a.popup.clamp_pan();
+                        render_popup(a);
+                    }
+                    a.popup.drag_last = (x, y);
+                    return;
+                }
+                let lay = PopupLayout::compute(a.popup.drawer_open, a.popup.show_zoom_reset());
+                let new_hit = lay.hit_test(x, y, a.popup.drawer_open, a.popup.show_zoom_reset());
+                let hit_changed = new_hit != a.popup.hover_hit;
+                a.popup.hover_hit = new_hit;
+                let map_changed = if new_hit == PopupHit::Map {
+                    a.popup.update_hover_map(x, y)
+                } else {
+                    let had = a.popup.hover_region.is_some() || a.popup.hover_neighbor.is_some();
+                    a.popup.hover_region = None;
+                    a.popup.hover_neighbor = None;
+                    had
+                };
+                let want_hand = (new_hit != PopupHit::None && new_hit != PopupHit::Map) || a.popup.hover_region.is_some();
+                if let Ok(cur) = LoadCursorW(None, if want_hand { IDC_HAND } else { IDC_ARROW }) {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(cur);
+                }
+                if hit_changed || map_changed {
+                    render_popup(a);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            enum ClickOut {
+                None,
+                Close,
+                Quit(HWND),
+                RegionDd(i32, i32),
+            }
+            let out = with_app(|a| {
+                let (x, y) = mouse_xy(lparam, a.layout.dpr);
+                let lay = PopupLayout::compute(a.popup.drawer_open, a.popup.show_zoom_reset());
+                let hit = lay.hit_test(x, y, a.popup.drawer_open, a.popup.show_zoom_reset());
+                match hit {
+                    PopupHit::Close => ClickOut::Close,
+                    PopupHit::ZoomIn => { a.popup.set_zoom(a.popup.zoom * 1.25, None); render_popup(a); ClickOut::None }
+                    PopupHit::ZoomOut => { a.popup.set_zoom(a.popup.zoom / 1.25, None); render_popup(a); ClickOut::None }
+                    PopupHit::ZoomReset => { a.popup.reset_view(); render_popup(a); ClickOut::None }
+                    PopupHit::SettingsToggle => {
+                        a.popup.drawer_open = !a.popup.drawer_open;
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::RegionCombo => {
+                        let mut r = windows::Win32::Foundation::RECT::default();
+                        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut r);
+                        ClickOut::RegionDd(
+                            r.left + (lay.region_combo.left * a.layout.dpr).round() as i32,
+                            r.top + (lay.region_combo.bottom * a.layout.dpr).round() as i32,
+                        )
+                    }
+                    PopupHit::AutoGeo => {
+                        a.cfg.auto_geo = !a.cfg.auto_geo;
+                        a.cfg.save();
+                        if a.cfg.auto_geo {
+                            trigger_geo(a);
+                        } else {
+                            a.geo_note.clear();
+                            render_popup(a);
+                        }
+                        ClickOut::None
+                    }
+                    PopupHit::Refresh => { trigger_fetch(a); ClickOut::None }
+                    PopupHit::ThemeAuto => { a.cfg.popup_theme = "auto".into(); a.cfg.save(); render_all(a); ClickOut::None }
+                    PopupHit::ThemeTransparent => { a.cfg.popup_theme = "transparent".into(); a.cfg.save(); render_all(a); ClickOut::None }
+                    PopupHit::ThemeDark => { a.cfg.popup_theme = "dark".into(); a.cfg.save(); render_all(a); ClickOut::None }
+                    PopupHit::ThemeLight => { a.cfg.popup_theme = "light".into(); a.cfg.save(); render_all(a); ClickOut::None }
+                    PopupHit::NudgeLeft => { apply_action_menu(a, MENU_NUDGE_INC); ClickOut::None }
+                    PopupHit::NudgeRight => { apply_action_menu(a, MENU_NUDGE_DEC); ClickOut::None }
+                    PopupHit::ChkSound => {
+                        a.cfg.sound_enabled = !a.cfg.sound_enabled;
+                        a.cfg.save();
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::ChkCollapse => { apply_action_menu(a, MENU_COLLAPSE); ClickOut::None }
+                    PopupHit::ChkAutostart => { apply_action_menu(a, MENU_AUTOSTART); ClickOut::None }
+                    PopupHit::Quit => ClickOut::Quit(a.pill_hwnd),
+                    PopupHit::Map => {
+                        a.popup.drag_active = true;
+                        a.popup.drag_moved = false;
+                        a.popup.drag_start = (x, y);
+                        a.popup.drag_last = (x, y);
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+                        ClickOut::None
+                    }
+                    PopupHit::None => ClickOut::None,
+                }
+            })
+            .unwrap_or(ClickOut::None);
+            match out {
+                ClickOut::None => {}
+                ClickOut::Close => request_close_popup(),
+                ClickOut::Quit(ph) => { let _ = DestroyWindow(ph); }
+                ClickOut::RegionDd(ax, ay) => show_region_dropdown(hwnd, ax, ay),
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            with_app(|a| {
+                if a.popup.drag_active {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                    let was_drag = a.popup.drag_moved;
+                    a.popup.drag_active = false;
+                    a.popup.drag_moved = false;
+                    if !was_drag {
+                        let (x, y) = mouse_xy(lparam, a.layout.dpr);
+                        let lay = PopupLayout::compute(a.popup.drawer_open, a.popup.show_zoom_reset());
+                        let inner = rectf(lay.map_rect.left + 1.0, lay.map_rect.top + 1.0, (lay.map_rect.right - lay.map_rect.left) - 2.0, (lay.map_rect.bottom - lay.map_rect.top) - 2.0);
+                        if let Some(rid) = hit_test_region(x, y, inner, 2.0, true, a.popup.zoom, a.popup.pan_x, a.popup.pan_y) {
+                            a.cfg.region_id = rid.to_string();
+                            a.cfg.auto_geo = false;
+                            a.cfg.save();
+                            a.geo_note.clear();
+                            render_all(a);
+                        }
+                    } else {
+                        render_popup(a);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MBUTTONDOWN => {
+            with_app(|a| {
+                a.popup.reset_view();
+                render_popup(a);
+            });
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            request_close_popup();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[inline]
+fn rectf(x: f32, y: f32, w: f32, h: f32) -> windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+    windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        log_warn(&format!("PANIC: {info}"));
+    }));
+    enable_per_monitor_dpi();
+
+    let mutex_name = to_wide_null("Local\\TryvogaWidgetSingleInstanceMutex");
+    unsafe {
+        let _ = CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr()));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+    }
+
+    let mut cfg = WidgetConfig::load();
+    cfg.autostart = is_autostart_enabled();
+    log_info("Starting native Rust TryvogaWidget (Win32 + Direct2D)");
+
+    let d2d = match D2dContext::new() {
+        Ok(c) => c,
+        Err(e) => {
+            log_warn(&format!("Failed to initialize Direct2D: {e}"));
+            return;
+        }
+    };
+
+    let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+    let pill_cls_w = to_wide_null("TryvogaPillWnd");
+    let popup_cls_w = to_wide_null("TryvogaPopupWnd");
+
+    unsafe {
+        let wc_pill = WNDCLASSW {
+            lpfnWndProc: Some(pill_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(pill_cls_w.as_ptr()),
+            hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc_pill);
+
+        let wc_popup = WNDCLASSW {
+            lpfnWndProc: Some(popup_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(popup_cls_w.as_ptr()),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc_popup);
+
+        let layout = compute_taskbar_layout(cfg.offset_x, cfg.collapsed);
+        let (px, py, pw, ph) = layout.to_phys(layout.pill_log);
+
+        let pill_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            PCWSTR(pill_cls_w.as_ptr()),
+            PCWSTR(to_wide_null("TryvogaWidget").as_ptr()),
+            WS_POPUP,
+            px,
+            py,
+            pw,
+            ph,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .expect("CreateWindowExW pill failed");
+        apply_no_activate_style(pill_hwnd);
+
+        let popup_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            PCWSTR(popup_cls_w.as_ptr()),
+            PCWSTR(to_wide_null("Карта тривог").as_ptr()),
+            WS_POPUP,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            POPUP_WIDTH,
+            ui_popup::POPUP_HEIGHT_BASE,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .expect("CreateWindowExW popup failed");
+
+        let (sx, sy, is_v) = get_pill_sample_point_phys(&layout);
+        let appearance = detect_taskbar_appearance(sx, sy, is_v);
+        let (alert_tx, alert_rx) = mpsc::channel();
+        let (geo_tx, geo_rx) = mpsc::channel();
+
+        let mut state = AppState {
+            d2d,
+            pill_hwnd,
+            popup_hwnd,
+            cfg: cfg.clone(),
+            layout,
+            appearance,
+            snapshot: None,
+            geo_note: String::new(),
+            last_level: None,
+            last_popup_close: Instant::now() - Duration::from_secs(1),
+            menu_open: false,
+            pill_hovered: false,
+            pill_dragging: false,
+            pill_drag_start_pos: 0,
+            pill_drag_start_off: 0,
+            pill_drag_moved: false,
+            pill_renderer: PillRenderer::new(),
+            popup: PopupState::new(),
+            alert_rx,
+            alert_tx,
+            geo_rx,
+            geo_tx,
+            tray_icon: HICON::default(),
+            tray_level: None,
+        };
+
+        update_tray_icon(&mut state, AlertLevel::Error, "Віджет Тривога", true);
+        render_pill(&mut state);
+        let _ = ShowWindow(pill_hwnd, SW_SHOWNOACTIVATE);
+        ensure_topmost(pill_hwnd);
+
+        let poll_ms = (cfg.poll_interval_sec.max(5) * 1000) as u32;
+        let _ = SetTimer(pill_hwnd, TIMER_POLL, poll_ms, None);
+        let _ = SetTimer(pill_hwnd, TIMER_MAINTAIN, 1500, None);
+        let _ = SetTimer(pill_hwnd, TIMER_THEME, 4000, None);
+        let _ = SetTimer(pill_hwnd, TIMER_TOPMOST, 500, None);
+
+        trigger_fetch(&state);
+        if cfg.auto_geo {
+            trigger_geo(&mut state);
+        }
+
+        APP.with(|cell| *cell.borrow_mut() = Some(state));
+        trim_working_set();
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        APP.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{format_duration_uk, parse_ubilling_payload, SimpleDateTime};
+    use crate::regions::{load_map_geometry, load_neighbor_data, neighbors_of, normalize_region_name, resolve_region_by_coords, REGIONS};
+    use crate::taskbar::{compute_popup_geometry, LogRect, TaskbarEdge, TaskbarLayout};
+    use crate::theme_sync::{parse_translucent_tb_settings, relative_luminance, resolve_popup_surface};
+    use crate::wash::{generate_wash_bgra, wash_grid_size};
+
+    const SAMPLE_API: &str = r#"{
+        "source": "Vadym Klymenko API",
+        "states": {
+            "Севастополь": {"alertnow": true, "changed": "2022-12-11 00:22:00"},
+            "Рівненська область": {"alertnow": false, "changed": "2026-12-27 19:12:08"},
+            "Житомирська область": {"alertnow": true, "changed": "2026-12-27 17:57:10"},
+            "м. Київ": {"alertnow": false, "changed": "2026-12-27 19:22:46"},
+            "Київська область": {"alertnow": true, "changed": "2026-12-27 18:03:38"},
+            "Львівська область": {"alertnow": false, "changed": "2026-12-27 19:22:46"}
+        }
+    }"#;
+
+    #[test]
+    fn test_regions_and_symmetric_neighbors() {
+        assert_eq!(REGIONS.len(), 27);
+        for r in REGIONS {
+            let nbs = neighbors_of(r.id);
+            assert!(!nbs.is_empty());
+            assert!(!nbs.contains(&r.id));
+            for nb in nbs {
+                assert!(neighbors_of(nb).contains(&r.id));
+            }
+        }
+        assert_eq!(normalize_region_name("АР Крим"), Some("crimea"));
+        assert_eq!(normalize_region_name("м. Київ"), Some("kyiv_city"));
+        assert_eq!(normalize_region_name("Kyiv Oblast"), Some("kyiv_oblast"));
+        assert_eq!(resolve_region_by_coords(50.4501, 30.5234), "kyiv_city");
+        assert_eq!(resolve_region_by_coords(49.8397, 24.0297), "lviv");
+    }
+
+    #[test]
+    fn test_embedded_geometry_and_neighbors() {
+        let geom = load_map_geometry();
+        assert_eq!(geom.polygons.len(), 25);
+        let nd = load_neighbor_data();
+        assert!(nd.regions.len() >= 100);
+        assert!(nd.foreign_borders.len() >= 7);
+        assert!(!nd.ukraine_borders.is_empty());
+        for nb in &nd.regions {
+            let low = nb.name.to_lowercase();
+            assert!(!low.contains("крим") && !low.contains("crimea"));
+        }
+    }
+
+    #[test]
+    fn test_api_parsing_status_and_duration() {
+        let snap = parse_ubilling_payload(SAMPLE_API);
+        assert!(snap.error.is_none());
+        assert!(snap.unmapped_keys.is_empty());
+        assert_eq!(snap.alerts.len(), 27);
+        let st_rivne = evaluate_region_status("rivne", Some(&snap), None);
+        assert_eq!(st_rivne.level, AlertLevel::Nearby);
+        let st_zhyt = evaluate_region_status("zhytomyr", Some(&snap), None);
+        assert_eq!(st_zhyt.level, AlertLevel::Alert);
+        let st_lviv = evaluate_region_status("lviv", Some(&snap), None);
+        assert_eq!(st_lviv.level, AlertLevel::Clear);
+
+        let now = SimpleDateTime { year: 2026, month: 12, day: 27, hour: 20, minute: 0, second: 0 };
+        assert_eq!(format_duration_uk("2026-12-27 19:59:40", Some(now)), "<1 хв");
+        assert_eq!(format_duration_uk("2026-12-27 19:45:00", Some(now)), "15 хв");
+        assert_eq!(format_duration_uk("2026-12-27 18:00:00", Some(now)), "2 год");
+        assert_eq!(format_duration_uk("2026-12-27 17:35:00", Some(now)), "2 год 25 хв");
+    }
+
+    #[test]
+    fn test_theme_and_popup_geometry() {
+        assert_eq!(relative_luminance((0, 0, 0)), 0.0);
+        assert!((relative_luminance((255, 255, 255)) - 1.0).abs() < 0.01);
+        assert_eq!(parse_translucent_tb_settings(r#"{"desktop_appearance":{"accent":"clear"}}"#), "clear");
+        let app = TaskbarAppearance {
+            translucent_tb_running: true,
+            translucent_tb_mode: "clear".into(),
+            ..Default::default()
+        };
+        let surf = resolve_popup_surface("auto", &app);
+        assert!(surf.outer_bg.a < 0.7);
+
+        let l_right = TaskbarLayout {
+            edge: TaskbarEdge::Right,
+            is_vertical: true,
+            dpr: 1.25,
+            mon_origin_phys: (0, 0),
+            pill_log: LogRect { x: 1478, y: 560, w: 54, h: 68 },
+            tray_log: LogRect { x: 1474, y: 0, w: 62, h: 864 },
+            screen_log: LogRect { x: 0, y: 0, w: 1536, h: 864 },
+        };
+        let pr = compute_popup_geometry(&l_right, 690, 524);
+        assert!(pr.right() < l_right.tray_log.left());
+    }
+
+    #[test]
+    fn test_wash_silhouette_and_distinct_colors() {
+        assert!(generate_wash_bgra(AlertLevel::Error, 690, 524, false).is_none());
+        let (gw, gh) = wash_grid_size(690, 524);
+        let wn = generate_wash_bgra(AlertLevel::Nearby, 690, 524, false).unwrap();
+        let wa = generate_wash_bgra(AlertLevel::Alert, 690, 524, false).unwrap();
+        assert_ne!(wn, wa);
+        let alpha_at = |buf: &[u8], x: u32, y: u32| buf[((y * gw + x) * 4 + 3) as usize];
+        assert!(alpha_at(&wn, 12, gh - 12) > 60);
+        assert!(alpha_at(&wn, (gw as f32 * 0.42) as u32, gh - 12) > 20);
+        assert_eq!(alpha_at(&wn, 12, 12), 0);
+        assert_eq!(alpha_at(&wn, gw - 12, 12), 0);
+        assert_eq!(alpha_at(&wn, gw - 12, gh - 12), 0);
+
+        assert!(alpha_at(&wa, 12, gh - 12) > 60);
+        assert_eq!(alpha_at(&wa, 12, 12), 0);
+        assert_eq!(alpha_at(&wa, gw - 12, 12), 0);
+        assert_eq!(alpha_at(&wa, gw - 12, gh - 12), 0);
+    }
+}
