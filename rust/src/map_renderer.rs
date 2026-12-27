@@ -66,7 +66,7 @@ const WIDGET_TO_KATOTTG: &[(&str, &str)] = &[
     ("zhytomyr", "UA18000000000041385"),
 ];
 
-fn katottg_for_widget_id(wid: &str) -> Option<&'static str> {
+pub fn katottg_for_widget_id(wid: &str) -> Option<&'static str> {
     WIDGET_TO_KATOTTG
         .iter()
         .find(|&&(w, _)| w == wid)

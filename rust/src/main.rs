@@ -4,6 +4,7 @@ mod api;
 mod config;
 mod d2d;
 mod map_renderer;
+mod provider;
 mod regions;
 mod taskbar;
 mod theme_sync;
@@ -99,6 +100,7 @@ struct AppState {
     geo_note: String,
     last_level: Option<AlertLevel>,
     last_popup_close: Instant,
+    rate_limit_until: Option<Instant>,
     menu_open: bool,
     pill_hovered: bool,
     pill_dragging: bool,
@@ -137,7 +139,7 @@ fn create_tray_dot_icon(level: AlertLevel) -> HICON {
         AlertLevel::Alert => [0x52, 0x5a, 0xff],  // BGR for #ff5a52
         AlertLevel::Nearby => [0x4e, 0xc1, 0xf2], // BGR for #f2c14e
         AlertLevel::Clear => [0x88, 0xc2, 0x56],  // BGR for #56c288
-        AlertLevel::Error => [0x8b, 0x85, 0x85],
+        AlertLevel::NoData | AlertLevel::Error => [0x8b, 0x85, 0x85],
     };
     let mut xor_bits = [0u8; 16 * 16 * 4];
     let mut and_mask = [0xFFu8; 16 * 2];
@@ -228,6 +230,7 @@ fn render_pill(app: &mut AppState) {
         AlertLevel::Alert => if en { format!("Alert: {rname}") } else { format!("Тривога: {rname}") },
         AlertLevel::Nearby => if en { format!("Alert nearby: {rname}") } else { format!("Поруч тривога: {rname}") },
         AlertLevel::Clear => if en { format!("All clear: {rname}") } else { format!("Спокійно: {rname}") },
+        AlertLevel::NoData => if en { format!("No data: {rname}") } else { format!("Немає даних: {rname}") },
         AlertLevel::Error => if en { "Alert Widget" } else { "Віджет Тривога" }.to_string(),
     };
     update_tray_icon(app, status.level, &tip, false);
@@ -243,6 +246,7 @@ fn render_popup(app: &mut AppState) {
     let empty_a = HashMap::new();
     let empty_c = HashMap::new();
     let alerts = app.snapshot.as_ref().map(|s| &s.alerts).unwrap_or(&empty_a);
+    let provider_resp = app.snapshot.as_ref().and_then(|s| s.provider_response.as_ref());
     let changed = app.snapshot.as_ref().map(|s| &s.changed_at).unwrap_or(&empty_c);
     let fetched = app.snapshot.as_ref().and_then(|s| s.fetched_at);
     app.popup.render(
@@ -253,6 +257,7 @@ fn render_popup(app: &mut AppState) {
         app.layout.mon_origin_phys,
         &status,
         alerts,
+        provider_resp,
         changed,
         fetched,
         &app.cfg,
@@ -568,8 +573,13 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 while let Ok(snap) = a.alert_rx.try_recv() {
                     let prev_level = a.last_level;
                     let is_first = a.snapshot.is_none();
-                    let active_cnt = snap.alerts.values().filter(|&&v| v).count();
+                    let active_cnt = snap.states.values().filter(|s| s.is_alert()).count();
                     let err_opt = snap.error.clone();
+                    if let Some(sec) = snap.rate_limit_retry_after_sec {
+                        a.rate_limit_until = Some(Instant::now() + Duration::from_secs(sec.clamp(15, 600)));
+                    } else if snap.error.is_none() {
+                        a.rate_limit_until = None;
+                    }
                     a.snapshot = Some(snap);
                     let st = evaluate_region_status(&a.cfg.region_id, a.snapshot.as_ref(), None);
                     if is_first || err_opt.is_some() {
@@ -617,7 +627,15 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_TIMER => {
             match wparam.0 {
                 TIMER_POLL => {
-                    with_app(|a| trigger_fetch(a));
+                    with_app(|a| {
+                        let cooling_down = a
+                            .rate_limit_until
+                            .map(|until| Instant::now() < until)
+                            .unwrap_or(false);
+                        if !cooling_down {
+                            trigger_fetch(a);
+                        }
+                    });
                 }
                 TIMER_TOPMOST => {
                     with_app(|a| {
@@ -1119,6 +1137,7 @@ fn main() {
             geo_note: String::new(),
             last_level: None,
             last_popup_close: Instant::now() - Duration::from_secs(1),
+            rate_limit_until: None,
             menu_open: false,
             pill_hovered: false,
             pill_dragging: false,
@@ -1222,13 +1241,16 @@ mod tests {
         let snap = parse_ubilling_payload(SAMPLE_API);
         assert!(snap.error.is_none());
         assert!(snap.unmapped_keys.is_empty());
-        assert_eq!(snap.alerts.len(), 27);
+        assert_eq!(snap.alerts.len(), 6);
         let st_rivne = evaluate_region_status("rivne", Some(&snap), None);
         assert_eq!(st_rivne.level, AlertLevel::Nearby);
         let st_zhyt = evaluate_region_status("zhytomyr", Some(&snap), None);
         assert_eq!(st_zhyt.level, AlertLevel::Alert);
         let st_lviv = evaluate_region_status("lviv", Some(&snap), None);
         assert_eq!(st_lviv.level, AlertLevel::Clear);
+        // Missing region MUST resolve to NoData, NEVER Clear
+        let st_crimea = evaluate_region_status("crimea", Some(&snap), None);
+        assert_eq!(st_crimea.level, AlertLevel::NoData);
 
         let now = SimpleDateTime { year: 2026, month: 12, day: 27, hour: 20, minute: 0, second: 0 };
         assert_eq!(format_duration_uk("2026-12-27 19:59:40", Some(now)), "<1 хв");

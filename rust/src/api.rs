@@ -11,11 +11,13 @@ use windows::Win32::Networking::WinHttp::{
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::config::{log_warn, to_wide_null};
+use crate::provider::{
+    parse_and_validate_json_payload, AlertProvider, FetchOptions, ProviderResponse,
+    ProviderSourceInfo, TerritoryAlertState, UbillingProvider,
+};
 use crate::regions::{neighbors_of, normalize_region_name, region_by_id, resolve_region_by_coords, REGIONS};
 
 const USER_AGENT: &str = "TryvogaWidget/2.0-rs (+https://ubilling.net.ua/aerialalerts/)";
-const PRIMARY_PATH: &str = "/aerialalerts/";
-const FALLBACK_PATH: &str = "/aerialalerts/?source=aiu";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SimpleDateTime {
@@ -128,15 +130,20 @@ pub enum AlertLevel {
     Alert,
     Nearby,
     Clear,
+    NoData,
     Error,
 }
 
 #[derive(Debug, Clone)]
 pub struct AlertSnapshot {
     pub alerts: HashMap<&'static str, bool>,
+    pub states: HashMap<&'static str, TerritoryAlertState>,
     pub changed_at: HashMap<&'static str, String>,
     pub fetched_at: Option<SimpleDateTime>,
     pub source: String,
+    pub source_info: Option<ProviderSourceInfo>,
+    pub provider_response: Option<ProviderResponse>,
+    pub rate_limit_retry_after_sec: Option<u64>,
     pub error: Option<String>,
     pub unmapped_keys: Vec<String>,
 }
@@ -145,12 +152,71 @@ impl AlertSnapshot {
     pub fn error(msg: String) -> Self {
         Self {
             alerts: HashMap::new(),
+            states: HashMap::new(),
             changed_at: HashMap::new(),
             fetched_at: None,
             source: String::new(),
+            source_info: None,
+            provider_response: None,
+            rate_limit_retry_after_sec: None,
             error: Some(msg),
             unmapped_keys: Vec::new(),
         }
+    }
+
+    pub fn from_provider_response(resp: ProviderResponse) -> Self {
+        let mut alerts = HashMap::new();
+        let mut states = HashMap::new();
+        let mut changed_at = HashMap::new();
+
+        for info in REGIONS {
+            let Some(rec) = resp.record_for_widget_id(info.id) else {
+                continue;
+            };
+            states.insert(info.id, rec.state);
+            match rec.state {
+                TerritoryAlertState::Alert | TerritoryAlertState::PartialAlert => {
+                    alerts.insert(info.id, true);
+                }
+                TerritoryAlertState::Clear => {
+                    alerts.insert(info.id, false);
+                }
+                // Explicit null/no_data must NEVER be added to `alerts` as false
+                TerritoryAlertState::NoData => {}
+            }
+            if let Some(ref ch) = rec.changed_at {
+                changed_at.insert(info.id, ch.clone());
+            }
+        }
+
+        let source_label = resp
+            .raw_source_label
+            .clone()
+            .unwrap_or_else(|| resp.source.display_name.clone());
+        let fetched_at = Some(resp.timing.fetched_at);
+        let unmapped_keys = resp.unmapped_keys.clone();
+        let source_info = Some(resp.source.clone());
+
+        Self {
+            alerts,
+            states,
+            changed_at,
+            fetched_at,
+            source: source_label,
+            source_info,
+            provider_response: Some(resp),
+            rate_limit_retry_after_sec: None,
+            error: None,
+            unmapped_keys,
+        }
+    }
+
+    /// Returns explicit state for a widget region ID, or `NoData` if absent (never `Clear`).
+    pub fn state_for_widget_id(&self, widget_id: &str) -> TerritoryAlertState {
+        self.states
+            .get(widget_id)
+            .copied()
+            .unwrap_or(TerritoryAlertState::NoData)
     }
 }
 
@@ -180,46 +246,10 @@ impl RegionStatus {
 }
 
 pub fn parse_ubilling_payload(raw_json: &str) -> AlertSnapshot {
-    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
-        return AlertSnapshot::error("Невірний формат JSON".to_string());
-    };
-    let Some(states) = val.get("states").and_then(|v| v.as_object()) else {
-        return AlertSnapshot::error("Невірний формат відповіді API".to_string());
-    };
-    let mut alerts = HashMap::with_capacity(REGIONS.len());
-    let mut changed_at = HashMap::with_capacity(REGIONS.len());
-    let mut unmapped = Vec::new();
-
-    for (raw_name, params) in states {
-        let Some(obj) = params.as_object() else {
-            continue;
-        };
-        let Some(rid) = normalize_region_name(raw_name) else {
-            unmapped.push(raw_name.clone());
-            continue;
-        };
-        let is_alert = obj.get("alertnow").and_then(|v| v.as_bool()).unwrap_or(false);
-        alerts.insert(rid, is_alert);
-        let ch = obj
-            .get("changed")
-            .or_else(|| obj.get("last_change"))
-            .or_else(|| obj.get("lastchange"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if !ch.is_empty() {
-            changed_at.insert(rid, ch.to_string());
-        }
-    }
-    for r in REGIONS {
-        alerts.entry(r.id).or_insert(false);
-    }
-    AlertSnapshot {
-        alerts,
-        changed_at,
-        fetched_at: Some(SimpleDateTime::now_local()),
-        source: val.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        error: None,
-        unmapped_keys: unmapped,
+    let source = UbillingProvider::new().source_info();
+    match parse_and_validate_json_payload(raw_json, source, 0, FetchOptions::default()) {
+        Ok(resp) => AlertSnapshot::from_provider_response(resp),
+        Err(e) => AlertSnapshot::error(e.user_message(false)),
     }
 }
 
@@ -232,7 +262,7 @@ pub fn evaluate_region_status(
     let Some(snap) = snapshot else {
         return RegionStatus::loading(rid);
     };
-    if snap.error.is_some() && snap.alerts.is_empty() {
+    if snap.error.is_some() && snap.states.is_empty() && snap.alerts.is_empty() {
         return RegionStatus {
             region_id: rid,
             level: AlertLevel::Error,
@@ -243,22 +273,26 @@ pub fn evaluate_region_status(
             error: snap.error.clone(),
         };
     }
-    let total_active = snap.alerts.values().filter(|&&v| v).count();
+    let total_active = snap
+        .states
+        .values()
+        .filter(|s| s.is_alert())
+        .count();
     let changed_raw = snap.changed_at.get(rid).cloned().unwrap_or_default();
-    let is_alert = *snap.alerts.get(rid).unwrap_or(&false);
+    let own_state = snap.state_for_widget_id(rid);
     let nearby: Vec<&'static str> = neighbors_of(rid)
         .iter()
         .copied()
-        .filter(|nid| *snap.alerts.get(nid).unwrap_or(&false))
+        .filter(|nid| snap.state_for_widget_id(nid).is_alert())
         .collect();
     let duration_text = format_duration_uk(&changed_raw, now);
 
-    let level = if is_alert {
-        AlertLevel::Alert
-    } else if !nearby.is_empty() {
-        AlertLevel::Nearby
-    } else {
-        AlertLevel::Clear
+    // Strictly forbid turning missing data (NoData) into Clear
+    let level = match own_state {
+        TerritoryAlertState::Alert | TerritoryAlertState::PartialAlert => AlertLevel::Alert,
+        TerritoryAlertState::Clear if !nearby.is_empty() => AlertLevel::Nearby,
+        TerritoryAlertState::Clear => AlertLevel::Clear,
+        TerritoryAlertState::NoData => AlertLevel::NoData,
     };
 
     RegionStatus {
@@ -369,31 +403,17 @@ fn winhttp_get(host: &str, path: &str, https: bool, timeout_ms: i32) -> Result<S
 }
 
 pub fn fetch_alerts() -> AlertSnapshot {
-    let mut last_err = String::new();
-    for path in [PRIMARY_PATH, FALLBACK_PATH] {
-        match winhttp_get("ubilling.net.ua", path, true, 8000) {
-            Ok(body) => {
-                let snap = parse_ubilling_payload(&body);
-                if let Some(ref e) = snap.error {
-                    last_err = e.clone();
-                    continue;
-                }
-                if !snap.unmapped_keys.is_empty() {
-                    log_warn(&format!("Unmapped API keys: {:?}", snap.unmapped_keys));
-                }
-                return snap;
-            }
-            Err(e) => {
-                log_warn(&format!("Alert fetch failed for {path}: {e}"));
-                last_err = e;
-            }
+    let provider = UbillingProvider::new();
+    match provider.fetch_statuses(FetchOptions::default()) {
+        Ok(resp) => AlertSnapshot::from_provider_response(resp),
+        Err(err) => {
+            log_warn(&format!("Provider fetch failed: {err}"));
+            let mut snap = AlertSnapshot::error(err.user_message(false));
+            snap.rate_limit_retry_after_sec = err.retry_after_sec();
+            snap.source_info = Some(provider.source_info());
+            snap
         }
     }
-    AlertSnapshot::error(if last_err.is_empty() {
-        "Немає з'єднання".to_string()
-    } else {
-        last_err
-    })
 }
 
 #[derive(Debug, Clone)]

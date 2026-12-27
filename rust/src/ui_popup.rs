@@ -25,6 +25,7 @@ use crate::map_renderer::{
     hit_test_neighbor, AdminLevel, LodMode, LodThresholds, MapInteractionState, MapProjection,
     MapRenderOptions, MultiLevelMapData, DEFAULT_SIMPLIFY_TOLERANCES, MAX_MAP_ZOOM, MIN_MAP_ZOOM,
 };
+use crate::provider::{ProviderResponse, TerritoryAlertState};
 use crate::regions::{country_display, neighbors_of, region_by_id};
 use crate::taskbar::LogRect;
 use crate::theme_sync::{resolve_popup_surface, PopupSurface, Rgba, TaskbarAppearance};
@@ -414,7 +415,7 @@ impl PopupState {
     }
 
     fn ensure_wash_bitmap(&mut self, d2d: &D2dContext, level: AlertLevel, w: u32, h: u32, is_light: bool) -> Option<ID2D1Bitmap> {
-        if level == AlertLevel::Error {
+        if matches!(level, AlertLevel::Error | AlertLevel::NoData) {
             return None;
         }
         let key = (level, w, h, is_light);
@@ -450,6 +451,7 @@ impl PopupState {
         mon_origin_phys: (i32, i32),
         status: &RegionStatus,
         alerts: &HashMap<&'static str, bool>,
+        provider_resp: Option<&ProviderResponse>,
         changed_at: &HashMap<&'static str, String>,
         fetched_at: Option<SimpleDateTime>,
         cfg: &WidgetConfig,
@@ -569,6 +571,15 @@ impl PopupState {
                 },
                 if light { Rgba::hex(0x137333, 1.0) } else { Rgba::hex(0x56c288, 1.0) },
             ),
+            AlertLevel::NoData => (
+                if en { "No Data" } else { "Немає даних" },
+                if en {
+                    format!("{reg_name}  ·  no data from provider")
+                } else {
+                    format!("{reg_name}  ·  дані від провайдера відсутні")
+                },
+                Rgba::hex(0x6b7280, 1.0),
+            ),
             AlertLevel::Error => (
                 if en { "No Connection" } else { "Немає зв'язку" },
                 status.error.clone().unwrap_or_else(|| if en { "Failed to fetch data" } else { "Не вдалося отримати дані" }.to_string()),
@@ -616,7 +627,11 @@ impl PopupState {
         if target_oid.is_some() && self.map_interaction.selected_oblast_id != target_oid {
             self.map_interaction.select_oblast_by_widget_id(&self.map_data, status.region_id);
         }
-        let statuses = build_status_map_from_oblast_alerts(&self.map_data, alerts, status.region_id);
+        let statuses = if let Some(pr) = provider_resp {
+            pr.to_map_statuses(status.region_id)
+        } else {
+            build_status_map_from_oblast_alerts(&self.map_data, alerts, status.region_id)
+        };
 
         d2d.fill_rr(lay.map_rect, 8.0, surf.map_bg);
         let inner_map = rectf(
@@ -905,7 +920,46 @@ impl PopupState {
                         .as_deref()
                         .or_else(|| self.map_data.widget_id_for_territory(&feat.id));
                     if let Some(rid) = wid_opt {
-                        let line_st = if *alerts.get(rid).unwrap_or(&false) {
+                        let line_st = if let Some(pr) = provider_resp {
+                            match pr.state_for_widget_id(rid) {
+                                TerritoryAlertState::Alert | TerritoryAlertState::PartialAlert => {
+                                    let dur = changed_at
+                                        .get(rid)
+                                        .map(|s| format_duration_lang(s, None, en))
+                                        .unwrap_or_default();
+                                    if dur.is_empty() {
+                                        if en { "Alert active" } else { "Триває тривога" }.to_string()
+                                    } else if en {
+                                        format!("Alert active · {dur}")
+                                    } else {
+                                        format!("Триває тривога · {dur}")
+                                    }
+                                }
+                                TerritoryAlertState::Clear if rid == status.region_id => {
+                                    let nb_a: Vec<&str> = neighbors_of(rid)
+                                        .iter()
+                                        .copied()
+                                        .filter(|n| pr.state_for_widget_id(n).is_alert())
+                                        .map(|n| region_by_id(n).map(|i| i.display_short(en)).unwrap_or(n))
+                                        .collect();
+                                    if nb_a.is_empty() {
+                                        if en { "No alert" } else { "Тривоги немає" }.to_string()
+                                    } else if en {
+                                        format!("Alert nearby: {}", nb_a.join(", "))
+                                    } else {
+                                        format!("Поруч тривога: {}", nb_a.join(", "))
+                                    }
+                                }
+                                TerritoryAlertState::Clear => {
+                                    if en { "No alert" } else { "Тривоги немає" }.to_string()
+                                }
+                                TerritoryAlertState::NoData => {
+                                    if en { "No data" } else { "Немає даних" }.to_string()
+                                }
+                            }
+                        } else if !alerts.contains_key(rid) {
+                            if en { "No data" } else { "Немає даних" }.to_string()
+                        } else if *alerts.get(rid).unwrap_or(&false) {
                             let dur = changed_at
                                 .get(rid)
                                 .map(|s| format_duration_lang(s, None, en))

@@ -1,0 +1,87 @@
+{
+  "source": "Local Offline Fixture",
+  "updated_at": "2026-12-28 00:30:00",
+  "territories": [
+    {
+      "id": "UA32000000000030281",
+      "widget_id": "kyiv_oblast",
+      "level": "oblast",
+      "name": "Київська область",
+      "state": "alert",
+      "changed_at": "2026-12-27 23:15:00",
+      "alert_type": "air_raid"
+    },
+    {
+      "id": "UA56000000000066151",
+      "widget_id": "rivne",
+      "level": "oblast",
+      "name": "Рівненська область",
+      "state": "clear",
+      "changed_at": "2026-12-27 22:10:00"
+    },
+    {
+      "id": "UA18000000000041385",
+      "widget_id": "zhytomyr",
+      "level": "oblast",
+      "name": "Житомирська область",
+      "state": "alert",
+      "changed_at": "2026-12-27 23:40:00",
+      "alert_type": "air_raid"
+    },
+    {
+      "id": "UA46000000000026241",
+      "widget_id": "lviv",
+      "level": "oblast",
+      "name": "Львівська область",
+      "state": "clear",
+      "changed_at": "2026-12-27 20:05:00"
+    },
+    {
+      "id": "UA63000000000041885",
+      "widget_id": "kharkiv",
+      "level": "oblast",
+      "name": "Харківська область",
+      "state": "partial_alert",
+      "changed_at": "2026-12-27 23:55:00",
+      "alert_type": "artillery"
+    },
+    {
+      "id": "UA85000000000065278",
+      "widget_id": "sevastopol",
+      "level": "oblast",
+      "name": "м. Севастополь",
+      "state": null,
+      "changed_at": null
+    },
+    {
+      "id": "UA32080000000053839",
+      "level": "district",
+      "name": "Бучанський район",
+      "state": "alert",
+      "changed_at": "2026-12-27 23:16:00",
+      "alert_type": "air_raid"
+    },
+    {
+      "id": "UA56060000000040974",
+      "level": "district",
+      "name": "Рівненський район",
+      "state": "clear",
+      "changed_at": "2026-12-27 22:10:00"
+    },
+    {
+      "id": "UA32080030000049007",
+      "level": "hromada",
+      "name": "Бучанська міська громада",
+      "state": "alert",
+      "changed_at": "2026-12-27 23:16:00",
+      "alert_type": "air_raid"
+    },
+    {
+      "id": "UA56060470000029785",
+      "level": "hromada",
+      "name": "Рівненська міська громада",
+      "state": "no_data",
+      "changed_at": null
+    }
+  ]
+}

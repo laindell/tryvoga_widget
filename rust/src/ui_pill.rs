@@ -60,7 +60,7 @@ impl PillRenderer {
             AlertLevel::Clear => {
                 if is_light { Rgba::hex(0x137333, 1.0) } else { Rgba::hex(0x56c288, 1.0) }
             }
-            AlertLevel::Error => {
+            AlertLevel::NoData | AlertLevel::Error => {
                 if is_light { Rgba::hex(0x737373, 1.0) } else { Rgba::hex(0x85858b, 1.0) }
             }
         };
@@ -125,6 +125,7 @@ impl PillRenderer {
                 }
                 AlertLevel::Nearby => if en { "Nearby" } else { "Поруч" }.to_string(),
                 AlertLevel::Clear => if en { "Clear" } else { "Тихо" }.to_string(),
+                AlertLevel::NoData => if en { "N/A" } else { "Н/Д" }.to_string(),
                 AlertLevel::Error => "...".to_string(),
             };
             let sw = if matches!(status.level, AlertLevel::Alert | AlertLevel::Nearby) { DWRITE_FONT_WEIGHT_MEDIUM } else { DWRITE_FONT_WEIGHT_NORMAL };
@@ -178,6 +179,7 @@ impl PillRenderer {
                 let sub = fetched_at.map(|d| d.format_hhmm()).unwrap_or_else(|| if en { "Calm" } else { "Спокійно" }.to_string());
                 (top, sub)
             }
+            AlertLevel::NoData => (region_short, if en { "No data" } else { "Немає даних" }.to_string()),
             AlertLevel::Error => (region_short, if en { "Updating" } else { "Оновлення" }.to_string()),
         };
 
