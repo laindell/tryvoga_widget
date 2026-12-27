@@ -4,7 +4,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 
-use crate::api::{AlertLevel, RegionStatus, SimpleDateTime};
+use crate::api::{format_duration_lang, AlertLevel, RegionStatus, SimpleDateTime};
 use crate::d2d::{rectf, D2dContext, LayeredSurface};
 use crate::map_renderer::draw_ukraine_map;
 use crate::regions::region_by_id;
@@ -35,6 +35,7 @@ impl PillRenderer {
         appearance: &TaskbarAppearance,
         collapsed: bool,
         hovered: bool,
+        en: bool,
     ) {
         let (px, py, pw, ph) = layout.to_phys(layout.pill_log);
         if !self.surface.ensure(pw, ph) {
@@ -99,14 +100,15 @@ impl PillRenderer {
         };
 
         let mut region_short = region_by_id(status.region_id)
-            .map(|i| i.short_name.to_string())
-            .unwrap_or_else(|| "Україна".to_string());
+            .map(|i| i.display_short(en).to_string())
+            .unwrap_or_else(|| if en { "Ukraine" } else { "Україна" }.to_string());
+        let dur_txt = format_duration_lang(&status.changed_at, None, en);
 
         if layout.is_vertical {
             d2d.fill_rr(rectf(r.left + 10.0, r.top + 2.0, (r.right - r.left) - 20.0, 2.8), 1.4, line_col);
             let map_h = ((r.bottom - r.top) * 0.42).clamp(20.0, 28.0);
             let map_rect = rectf(r.left + 4.0, r.top + 7.0, (r.right - r.left) - 8.0, map_h);
-            draw_ukraine_map(d2d, map_rect, alerts, status.region_id, None, None, true, is_light, 2.0, false, false, 1.0, 0.0, 0.0);
+            draw_ukraine_map(d2d, map_rect, alerts, status.region_id, None, None, true, is_light, 2.0, false, false, 1.0, 0.0, 0.0, en);
 
             let tf = d2d.make_text_format("Segoe UI", 10.0, DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let ty = map_rect.bottom + 1.0;
@@ -114,11 +116,15 @@ impl PillRenderer {
 
             let st_txt = match status.level {
                 AlertLevel::Alert => {
-                    let t = status.duration_text.replace(" год ", "г ").replace(" хв", "хв");
-                    if t.is_empty() || t.chars().count() > 8 { "Тривога".to_string() } else { t }
+                    let t = dur_txt.replace(" год ", "г ").replace(" хв", "хв");
+                    if t.is_empty() || t.chars().count() > 8 {
+                        if en { "Alert".to_string() } else { "Тривога".to_string() }
+                    } else {
+                        t
+                    }
                 }
-                AlertLevel::Nearby => "Поруч".to_string(),
-                AlertLevel::Clear => "Тихо".to_string(),
+                AlertLevel::Nearby => if en { "Nearby" } else { "Поруч" }.to_string(),
+                AlertLevel::Clear => if en { "Clear" } else { "Тихо" }.to_string(),
                 AlertLevel::Error => "...".to_string(),
             };
             let sw = if matches!(status.level, AlertLevel::Alert | AlertLevel::Nearby) { DWRITE_FONT_WEIGHT_MEDIUM } else { DWRITE_FONT_WEIGHT_NORMAL };
@@ -134,40 +140,45 @@ impl PillRenderer {
         let compact = (r.bottom - r.top) < 31.0;
         let map_pv = if compact { 2.0 } else { 4.0 };
         let map_rect = rectf(r.left + 9.0, r.top + map_pv, if compact { 40.0 } else { 42.0 }, (r.bottom - r.top) - 2.0 * map_pv);
-        draw_ukraine_map(d2d, map_rect, alerts, status.region_id, None, None, true, is_light, 2.0, false, false, 1.0, 0.0, 0.0);
+        draw_ukraine_map(d2d, map_rect, alerts, status.region_id, None, None, true, is_light, 2.0, false, false, 1.0, 0.0, 0.0, en);
 
         if region_short.chars().count() > 9 {
             region_short = format!("{}.", region_short.chars().take(8).collect::<String>());
         }
         let (top_text, sub_text) = match status.level {
             AlertLevel::Alert => {
-                let top = if !status.duration_text.is_empty() {
-                    format!("{region_short} · {}", status.duration_text)
+                let top = if !dur_txt.is_empty() {
+                    format!("{region_short} · {dur_txt}")
                 } else {
                     region_short.clone()
                 };
-                (top, format!("Тривога ({})", status.total_active))
+                let sub = if en {
+                    format!("Alert ({})", status.total_active)
+                } else {
+                    format!("Тривога ({})", status.total_active)
+                };
+                (top, sub)
             }
             AlertLevel::Nearby => {
-                let top = format!("{region_short} · поруч");
+                let top = if en { format!("{region_short} · nearby") } else { format!("{region_short} · поруч") };
                 let sub = if let Some(&first) = status.nearby_regions.first() {
-                    let n = region_by_id(first).map(|i| i.short_name).unwrap_or(first);
+                    let n = region_by_id(first).map(|i| i.display_short(en)).unwrap_or(first);
                     if status.nearby_regions.len() > 1 {
                         format!("{n} +{}", status.nearby_regions.len() - 1)
                     } else {
                         n.to_string()
                     }
                 } else {
-                    "Сусідній регіон".to_string()
+                    if en { "Neighbor region" } else { "Сусідній регіон" }.to_string()
                 };
                 (top, sub)
             }
             AlertLevel::Clear => {
-                let top = format!("{region_short} · тихо");
-                let sub = fetched_at.map(|d| d.format_hhmm()).unwrap_or_else(|| "Спокійно".to_string());
+                let top = if en { format!("{region_short} · clear") } else { format!("{region_short} · тихо") };
+                let sub = fetched_at.map(|d| d.format_hhmm()).unwrap_or_else(|| if en { "Calm" } else { "Спокійно" }.to_string());
                 (top, sub)
             }
-            AlertLevel::Error => (region_short, "Оновлення".to_string()),
+            AlertLevel::Error => (region_short, if en { "Updating" } else { "Оновлення" }.to_string()),
         };
 
         let tx = map_rect.right + 5.0;

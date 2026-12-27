@@ -46,6 +46,24 @@ impl Default for TaskbarAppearance {
     }
 }
 
+impl TaskbarAppearance {
+    pub fn localized_source_label(&self, en: bool) -> String {
+        if !en {
+            return self.source_label.clone();
+        }
+        let s = self.source_label.as_str();
+        s.replace("Прозора", "Clear")
+            .replace("Розмиття", "Blur")
+            .replace("Акрил", "Acrylic")
+            .replace("Суцільна", "Opaque")
+            .replace("Звичайна", "Normal")
+            .replace("знайдено", "found")
+            .replace("Акцент", "Accent")
+            .replace("Світла", "Light")
+            .replace("Темна", "Dark")
+    }
+}
+
 fn ttb_mode_label(mode: &str) -> &str {
     match mode {
         "clear" => "Прозора",

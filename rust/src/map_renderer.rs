@@ -16,14 +16,14 @@ const COS_LAT: f64 = 0.6560590289905073; // cos(49 deg)
 pub const MIN_MAP_ZOOM: f64 = 0.65;
 pub const MAX_MAP_ZOOM: f64 = 4.0;
 
-const COUNTRY_LABELS: &[(&str, f64, f64)] = &[
-    ("Польща", 20.6, 51.4),
-    ("Білорусь", 28.0, 53.3),
-    ("РФ", 41.2, 50.8),
-    ("Молдова", 28.3, 47.0),
-    ("Румунія", 25.0, 46.1),
-    ("Угорщина", 20.4, 47.3),
-    ("Словаччина", 20.8, 48.9),
+const COUNTRY_LABELS: &[(&str, &str, f64, f64)] = &[
+    ("Польща", "Poland", 20.6, 51.4),
+    ("Білорусь", "Belarus", 28.0, 53.3),
+    ("РФ", "RF", 41.2, 50.8),
+    ("Молдова", "Moldova", 28.3, 47.0),
+    ("Румунія", "Romania", 25.0, 46.1),
+    ("Угорщина", "Hungary", 20.4, 47.3),
+    ("Словаччина", "Slovakia", 20.8, 48.9),
 ];
 
 #[derive(Clone, Copy)]
@@ -259,6 +259,7 @@ pub fn draw_ukraine_map(
     zoom: f64,
     pan_x: f64,
     pan_y: f64,
+    en: bool,
 ) {
     let pal = if light_mode { LIGHT_PAL } else { DARK_PAL };
     let show_ext = include_neighbors && !is_mini;
@@ -331,10 +332,10 @@ pub fn draw_ukraine_map(
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         );
-        for &(cname, clon, clat) in COUNTRY_LABELS {
+        for &(cname_uk, cname_en, clon, clat) in COUNTRY_LABELS {
             let (px, py) = proj.project(clon, clat);
             if px >= rect.left && px <= rect.right && py >= rect.top && py <= rect.bottom {
-                d2d.draw_text(cname, &c_tf, rectf(px - 44.0, py - 8.0, 88.0, 16.0), pal.ext_label);
+                d2d.draw_text(if en { cname_en } else { cname_uk }, &c_tf, rectf(px - 44.0, py - 8.0, 88.0, 16.0), pal.ext_label);
             }
         }
     }
@@ -475,8 +476,8 @@ pub fn draw_ukraine_map(
             } else {
                 (pal.label_calm, pal.label_shadow)
             };
-            d2d.draw_text(info.short_name, &l_tf, rectf(lx - 35.0, ly - 6.0, 72.0, 14.0), sh);
-            d2d.draw_text(info.short_name, &l_tf, rectf(lx - 36.0, ly - 7.0, 72.0, 14.0), fg);
+            d2d.draw_text(info.display_short(en), &l_tf, rectf(lx - 35.0, ly - 6.0, 72.0, 14.0), sh);
+            d2d.draw_text(info.display_short(en), &l_tf, rectf(lx - 36.0, ly - 7.0, 72.0, 14.0), fg);
         }
     }
 
@@ -548,8 +549,9 @@ pub fn draw_ukraine_map(
                 pal.label_calm
             };
             let sh = if on_red { Rgba::u8(0, 0, 0, 185) } else { pal.label_shadow };
-            d2d.draw_text("Київ", &k_tf, rectf(cx + 10.0, cy - 7.0, 44.0, 16.0), sh);
-            d2d.draw_text("Київ", &k_tf, rectf(cx + 9.0, cy - 8.0, 44.0, 16.0), fg);
+            let kyiv_lbl = if en { "Kyiv" } else { "Київ" };
+            d2d.draw_text(kyiv_lbl, &k_tf, rectf(cx + 10.0, cy - 7.0, 44.0, 16.0), sh);
+            d2d.draw_text(kyiv_lbl, &k_tf, rectf(cx + 9.0, cy - 8.0, 44.0, 16.0), fg);
         }
     }
 

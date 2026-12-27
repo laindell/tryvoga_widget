@@ -192,6 +192,7 @@ class TryvogaController(QObject):
         self.pill.refresh_requested.connect(self.trigger_fetch)
         self.pill.auto_geo_requested.connect(self.trigger_geo)
         self.pill.popup_theme_requested.connect(self.set_popup_theme)
+        self.pill.language_changed.connect(self.set_language)
         self.pill.collapse_toggled.connect(self.set_collapsed)
         self.pill.offset_changed.connect(self.set_offset_x)
         self.pill.nudge_requested.connect(self.nudge_offset)
@@ -202,6 +203,7 @@ class TryvogaController(QObject):
         self.popup.auto_geo_requested.connect(self.trigger_geo)
         self.popup.refresh_requested.connect(self.trigger_fetch)
         self.popup.popup_theme_changed.connect(self.set_popup_theme)
+        self.popup.language_changed.connect(self.set_language)
         self.popup.collapse_toggled.connect(self.set_collapsed)
         self.popup.nudge_requested.connect(self.nudge_offset)
         self.popup.sound_toggled.connect(self.set_sound_enabled)
@@ -336,6 +338,7 @@ class TryvogaController(QObject):
             appearance=self.appearance,
             popup_theme=self.config.popup_theme,
             collapsed=self.config.collapsed,
+            language=self.config.language,
         )
         self.popup.update_state(
             status,
@@ -352,13 +355,18 @@ class TryvogaController(QObject):
             appearance=self.appearance,
             popup_theme=self.config.popup_theme,
             collapsed=self.config.collapsed,
+            language=self.config.language,
         )
 
         self.tray.setIcon(_make_tray_icon(status.level))
         info = REGION_BY_ID.get(status.region_id)
         rname = info.short_name if info else status.region_id
-        lvl_map = {"alert": "ТРИВОГА", "nearby": "Поруч", "clear": "Тихо", "error": "Офлайн"}
-        self.tray.setToolTip(f"Тривога: {rname} — {lvl_map.get(status.level, '')}")
+        if self.config.language == "en":
+            lvl_map = {"alert": "ALERT", "nearby": "Nearby", "clear": "Clear", "error": "Offline"}
+            self.tray.setToolTip(f"Alert: {rname} — {lvl_map.get(status.level, '')}")
+        else:
+            lvl_map = {"alert": "ТРИВОГА", "nearby": "Поруч", "clear": "Тихо", "error": "Офлайн"}
+            self.tray.setToolTip(f"Тривога: {rname} — {lvl_map.get(status.level, '')}")
 
     def select_region(self, region_id: str) -> None:
         if region_id not in REGION_BY_ID:
@@ -389,6 +397,14 @@ class TryvogaController(QObject):
         self.config.popup_theme = theme
         self.config.save()
         logger.info("Popup theme changed: %s", theme)
+        self._render_all()
+
+    def set_language(self, lang: str) -> None:
+        if lang not in ("uk", "en"):
+            return
+        self.config.language = lang
+        self.config.save()
+        logger.info("Language changed: %s", lang)
         self._render_all()
 
     def set_collapsed(self, collapsed: bool) -> None:

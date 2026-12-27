@@ -10,10 +10,37 @@ pub struct RegionInfo {
     pub id: &'static str,
     pub name_uk: &'static str,
     pub short_name: &'static str,
+    pub name_en: &'static str,
+    pub short_en: &'static str,
     pub lat: f64,
     pub lon: f64,
     pub is_city_marker: bool,
     pub aliases: &'static [&'static str],
+}
+
+impl RegionInfo {
+    pub fn display_name(&self, en: bool) -> &'static str {
+        if en { self.name_en } else { self.name_uk }
+    }
+    pub fn display_short(&self, en: bool) -> &'static str {
+        if en { self.short_en } else { self.short_name }
+    }
+}
+
+pub fn country_display<'a>(iso: &str, fallback_uk: &'a str, en: bool) -> &'a str {
+    if !en {
+        return fallback_uk;
+    }
+    match iso {
+        "POL" => "Poland",
+        "SVK" => "Slovakia",
+        "HUN" => "Hungary",
+        "ROU" => "Romania",
+        "MDA" => "Moldova",
+        "BLR" => "Belarus",
+        "RUS" => "RF",
+        _ => fallback_uk,
+    }
 }
 
 pub const REGIONS: &[RegionInfo] = &[
@@ -21,6 +48,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "kyiv_city",
         name_uk: "м. Київ",
         short_name: "Київ",
+        name_en: "Kyiv City",
+        short_en: "Kyiv",
         lat: 50.4501,
         lon: 30.5234,
         is_city_marker: true,
@@ -30,6 +59,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "kyiv_oblast",
         name_uk: "Київська область",
         short_name: "Київщина",
+        name_en: "Kyiv Oblast",
+        short_en: "Kyiv reg.",
         lat: 49.88,
         lon: 30.22,
         is_city_marker: false,
@@ -39,6 +70,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "vinnytsia",
         name_uk: "Вінницька область",
         short_name: "Вінниця",
+        name_en: "Vinnytsia Oblast",
+        short_en: "Vinnytsia",
         lat: 48.92,
         lon: 28.48,
         is_city_marker: false,
@@ -48,6 +81,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "volyn",
         name_uk: "Волинська область",
         short_name: "Волинь",
+        name_en: "Volyn Oblast",
+        short_en: "Volyn",
         lat: 51.03,
         lon: 25.00,
         is_city_marker: false,
@@ -57,6 +92,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "dnipro",
         name_uk: "Дніпропетровська область",
         short_name: "Дніпро",
+        name_en: "Dnipropetrovsk Oblast",
+        short_en: "Dnipro",
         lat: 48.37,
         lon: 34.90,
         is_city_marker: false,
@@ -66,6 +103,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "donetsk",
         name_uk: "Донецька область",
         short_name: "Донецьк",
+        name_en: "Donetsk Oblast",
+        short_en: "Donetsk",
         lat: 48.10,
         lon: 37.65,
         is_city_marker: false,
@@ -75,6 +114,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "zhytomyr",
         name_uk: "Житомирська область",
         short_name: "Житомир",
+        name_en: "Zhytomyr Oblast",
+        short_en: "Zhytomyr",
         lat: 50.62,
         lon: 28.40,
         is_city_marker: false,
@@ -84,6 +125,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "zakarpattia",
         name_uk: "Закарпатська область",
         short_name: "Закарп.",
+        name_en: "Zakarpattia Oblast",
+        short_en: "Zakarp.",
         lat: 48.42,
         lon: 23.15,
         is_city_marker: false,
@@ -93,6 +136,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "zaporizhzhia",
         name_uk: "Запорізька область",
         short_name: "Запоріж.",
+        name_en: "Zaporizhzhia Oblast",
+        short_en: "Zaporizh.",
         lat: 47.30,
         lon: 35.65,
         is_city_marker: false,
@@ -102,6 +147,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "ivano_frankivsk",
         name_uk: "Івано-Франківська область",
         short_name: "Ів.-Фр.",
+        name_en: "Ivano-Frankivsk Oblast",
+        short_en: "Iv.-Fr.",
         lat: 48.72,
         lon: 24.65,
         is_city_marker: false,
@@ -111,6 +158,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "kirovohrad",
         name_uk: "Кіровоградська область",
         short_name: "Кропивн.",
+        name_en: "Kirovohrad Oblast",
+        short_en: "Kropyvn.",
         lat: 48.42,
         lon: 32.00,
         is_city_marker: false,
@@ -120,6 +169,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "luhansk",
         name_uk: "Луганська область",
         short_name: "Луганськ",
+        name_en: "Luhansk Oblast",
+        short_en: "Luhansk",
         lat: 48.95,
         lon: 39.00,
         is_city_marker: false,
@@ -129,6 +180,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "lviv",
         name_uk: "Львівська область",
         short_name: "Львів",
+        name_en: "Lviv Oblast",
+        short_en: "Lviv",
         lat: 49.72,
         lon: 23.95,
         is_city_marker: false,
@@ -138,6 +191,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "mykolaiv",
         name_uk: "Миколаївська область",
         short_name: "Миколаїв",
+        name_en: "Mykolaiv Oblast",
+        short_en: "Mykolaiv",
         lat: 47.42,
         lon: 31.95,
         is_city_marker: false,
@@ -147,6 +202,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "odesa",
         name_uk: "Одеська область",
         short_name: "Одеса",
+        name_en: "Odesa Oblast",
+        short_en: "Odesa",
         lat: 46.85,
         lon: 30.05,
         is_city_marker: false,
@@ -156,6 +213,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "poltava",
         name_uk: "Полтавська область",
         short_name: "Полтава",
+        name_en: "Poltava Oblast",
+        short_en: "Poltava",
         lat: 49.62,
         lon: 34.05,
         is_city_marker: false,
@@ -165,6 +224,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "rivne",
         name_uk: "Рівненська область",
         short_name: "Рівне",
+        name_en: "Rivne Oblast",
+        short_en: "Rivne",
         lat: 50.95,
         lon: 26.35,
         is_city_marker: false,
@@ -174,6 +235,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "sumy",
         name_uk: "Сумська область",
         short_name: "Суми",
+        name_en: "Sumy Oblast",
+        short_en: "Sumy",
         lat: 51.15,
         lon: 34.35,
         is_city_marker: false,
@@ -183,6 +246,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "ternopil",
         name_uk: "Тернопільська область",
         short_name: "Терноп.",
+        name_en: "Ternopil Oblast",
+        short_en: "Ternopil",
         lat: 49.40,
         lon: 25.60,
         is_city_marker: false,
@@ -192,6 +257,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "kharkiv",
         name_uk: "Харківська область",
         short_name: "Харків",
+        name_en: "Kharkiv Oblast",
+        short_en: "Kharkiv",
         lat: 49.62,
         lon: 36.35,
         is_city_marker: false,
@@ -201,6 +268,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "kherson",
         name_uk: "Херсонська область",
         short_name: "Херсон",
+        name_en: "Kherson Oblast",
+        short_en: "Kherson",
         lat: 46.65,
         lon: 33.25,
         is_city_marker: false,
@@ -210,6 +279,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "khmelnytskyi",
         name_uk: "Хмельницька область",
         short_name: "Хмельн.",
+        name_en: "Khmelnytskyi Oblast",
+        short_en: "Khmel.",
         lat: 49.55,
         lon: 27.00,
         is_city_marker: false,
@@ -219,6 +290,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "cherkasy",
         name_uk: "Черкаська область",
         short_name: "Черкаси",
+        name_en: "Cherkasy Oblast",
+        short_en: "Cherkasy",
         lat: 49.25,
         lon: 31.40,
         is_city_marker: false,
@@ -228,6 +301,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "chernivtsi",
         name_uk: "Чернівецька область",
         short_name: "Чернівці",
+        name_en: "Chernivtsi Oblast",
+        short_en: "Chernivtsi",
         lat: 48.28,
         lon: 25.95,
         is_city_marker: false,
@@ -237,6 +312,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "chernihiv",
         name_uk: "Чернігівська область",
         short_name: "Чернігів",
+        name_en: "Chernihiv Oblast",
+        short_en: "Chernihiv",
         lat: 51.48,
         lon: 31.85,
         is_city_marker: false,
@@ -246,6 +323,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "crimea",
         name_uk: "Автономна Республіка Крим",
         short_name: "АР Крим",
+        name_en: "AR Crimea",
+        short_en: "Crimea",
         lat: 45.32,
         lon: 34.35,
         is_city_marker: false,
@@ -255,6 +334,8 @@ pub const REGIONS: &[RegionInfo] = &[
         id: "sevastopol",
         name_uk: "м. Севастополь",
         short_name: "Севаст.",
+        name_en: "Sevastopol",
+        short_en: "Sevast.",
         lat: 44.6166,
         lon: 33.5254,
         is_city_marker: true,
@@ -376,7 +457,7 @@ pub fn normalize_region_name(raw_name: &str) -> Option<&'static str> {
     None
 }
 
-pub fn sorted_regions_for_ui() -> Vec<&'static RegionInfo> {
+pub fn sorted_regions_for_ui_lang(en: bool) -> Vec<&'static RegionInfo> {
     let mut out = Vec::with_capacity(REGIONS.len());
     if let Some(kc) = region_by_id("kyiv_city") {
         out.push(kc);
@@ -388,9 +469,13 @@ pub fn sorted_regions_for_ui() -> Vec<&'static RegionInfo> {
         .iter()
         .filter(|r| r.id != "kyiv_city" && r.id != "kyiv_oblast")
         .collect();
-    rest.sort_by(|a, b| a.name_uk.to_lowercase().cmp(&b.name_uk.to_lowercase()));
+    rest.sort_by(|a, b| a.display_name(en).to_lowercase().cmp(&b.display_name(en).to_lowercase()));
     out.extend(rest);
     out
+}
+
+pub fn sorted_regions_for_ui() -> Vec<&'static RegionInfo> {
+    sorted_regions_for_ui_lang(false)
 }
 
 #[derive(Debug, Clone)]

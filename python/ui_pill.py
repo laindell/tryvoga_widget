@@ -10,9 +10,9 @@ from PyQt6.QtCore import QPoint, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import QMenu, QWidget
 
-from api import RegionStatus
+from api import RegionStatus, format_duration
 from map_renderer import draw_ukraine_map
-from regions import REGION_BY_ID
+from regions import REGION_BY_ID, region_display_name, region_short_name
 from taskbar import PILL_HORIZ_H, PILL_HORIZ_W, apply_no_activate_style, ensure_topmost
 from theme_sync import TaskbarAppearance
 
@@ -90,6 +90,7 @@ class TaskbarAlertPill(QWidget):
     refresh_requested = pyqtSignal()
     auto_geo_requested = pyqtSignal()
     popup_theme_requested = pyqtSignal(str)
+    language_changed = pyqtSignal(str)
     collapse_toggled = pyqtSignal(bool)
     offset_changed = pyqtSignal(int)
     nudge_requested = pyqtSignal(int)
@@ -118,6 +119,7 @@ class TaskbarAlertPill(QWidget):
 
         self._appearance = TaskbarAppearance()
         self._popup_theme: str = "auto"
+        self._language: str = "uk"
         self._is_vertical: bool = False
         self._collapsed: bool = False
 
@@ -166,6 +168,7 @@ class TaskbarAlertPill(QWidget):
         appearance: Optional[TaskbarAppearance] = None,
         popup_theme: str = "auto",
         collapsed: Optional[bool] = None,
+        language: str = "uk",
     ) -> None:
         self._status = status
         self._alerts = dict(alerts)
@@ -176,6 +179,7 @@ class TaskbarAlertPill(QWidget):
         if appearance is not None:
             self._appearance = appearance
         self._popup_theme = popup_theme
+        self._language = language if language in ("uk", "en") else "uk"
         if collapsed is not None:
             self._collapsed = collapsed
 
@@ -190,23 +194,44 @@ class TaskbarAlertPill(QWidget):
         self.update()
 
     def _update_tooltip(self) -> None:
-        info = REGION_BY_ID.get(self._status.region_id)
-        name = info.name_uk if info else self._status.region_id
+        en = self._language == "en"
+        name = region_display_name(self._status.region_id, self._language)
         lvl = self._status.level
+        dur_txt = format_duration(self._status.changed_at, lang=self._language)
         if lvl == "alert":
-            dur = f" ({self._status.duration_text})" if self._status.duration_text else ""
-            tip = f"Повітряна тривога: {name}{dur}\nАктивних регіонів: {self._status.total_active}"
+            dur = f" ({dur_txt})" if dur_txt else ""
+            tip = (
+                f"Air Raid Alert: {name}{dur}\nActive regions: {self._status.total_active}"
+                if en
+                else f"Повітряна тривога: {name}{dur}\nАктивних регіонів: {self._status.total_active}"
+            )
         elif lvl == "nearby":
-            nb_names = ", ".join(REGION_BY_ID[n].short_name for n in self._status.nearby_regions[:4])
-            tip = f"Тривога поруч: {name}\nСусіди: {nb_names}\nАктивних регіонів: {self._status.total_active}"
+            nb_names = ", ".join(region_short_name(n, self._language) for n in self._status.nearby_regions[:4])
+            tip = (
+                f"Alert nearby: {name}\nNeighbors: {nb_names}\nActive regions: {self._status.total_active}"
+                if en
+                else f"Тривога поруч: {name}\nСусіди: {nb_names}\nАктивних регіонів: {self._status.total_active}"
+            )
         elif lvl == "clear":
-            tip = f"{name}: тривоги немає\nАктивних по Україні: {self._status.total_active}"
+            tip = (
+                f"{name}: all clear\nActive in Ukraine: {self._status.total_active}"
+                if en
+                else f"{name}: тривоги немає\nАктивних по Україні: {self._status.total_active}"
+            )
         else:
-            tip = f"Немає даних ({self._status.error or 'очікування'})"
+            tip = (
+                f"No data ({self._status.error or 'loading'})"
+                if en
+                else f"Немає даних ({self._status.error or 'очікування'})"
+            )
         if self._demo_mode:
-            tip += "\n[Тестовий режим]"
-        tip += f"\nПанель: {self._appearance.source_label}"
-        tip += "\nЛКМ — карта · СКМ — згорнути/розгорнути · Shift+тягнути — зсув"
+            tip += "\n[Demo mode]" if en else "\n[Тестовий режим]"
+        tip += f"\n{'Taskbar' if en else 'Панель'}: {self._appearance.source_label}"
+        tip += (
+            "\nLMB — map · MMB — collapse/expand · Shift+drag — move"
+            if en
+            else "\nЛКМ — карта · СКМ — згорнути/розгорнути · Shift+тягнути — зсув"
+        )
         self.setToolTip(tip)
 
     def _on_tick(self) -> None:
@@ -271,45 +296,54 @@ class TaskbarAlertPill(QWidget):
         menu = QMenu(self)
         style = LIGHT_MENU_STYLE if self._appearance.is_light else DARK_MENU_STYLE
         menu.setStyleSheet(style)
+        en = self._language == "en"
 
-        menu.addAction("Відкрити карту тривог").triggered.connect(self.clicked.emit)
-        toggle_lbl = "Розгорнути віджет" if self._collapsed else "Згорнути в лінію"
+        menu.addAction("Open alert map" if en else "Відкрити карту тривог").triggered.connect(self.clicked.emit)
+        toggle_lbl = ("Expand widget" if self._collapsed else "Collapse to line") if en else ("Розгорнути віджет" if self._collapsed else "Згорнути в лінію")
         menu.addAction(toggle_lbl).triggered.connect(lambda: self.collapse_toggled.emit(not self._collapsed))
-        menu.addAction("Оновити зараз").triggered.connect(self.refresh_requested.emit)
-        menu.addAction("Визначити за геолокацією").triggered.connect(self.auto_geo_requested.emit)
+        menu.addAction("Refresh now" if en else "Оновити зараз").triggered.connect(self.refresh_requested.emit)
+        menu.addAction("Detect location" if en else "Визначити за геолокацією").triggered.connect(self.auto_geo_requested.emit)
         menu.addSeparator()
 
-        win_menu = menu.addMenu("Стиль вікна")
+        win_menu = menu.addMenu("Window style" if en else "Стиль вікна")
         win_menu.setStyleSheet(style)
         for key, label in (
-            ("auto", "Авто (під панель)"),
-            ("transparent", "Прозоре"),
-            ("dark", "Темне"),
-            ("light", "Світле"),
+            ("auto", "Auto (match taskbar)" if en else "Авто (під панель)"),
+            ("transparent", "Transparent" if en else "Прозоре"),
+            ("dark", "Dark" if en else "Темне"),
+            ("light", "Light" if en else "Світле"),
         ):
             act = win_menu.addAction(label)
             act.setCheckable(True)
             act.setChecked(self._popup_theme == key)
             act.triggered.connect(lambda checked=False, k=key: self.popup_theme_requested.emit(k))
 
-        pos_menu = menu.addMenu("Зсув на панелі завдань")
+        lang_menu = menu.addMenu("Мова / Language")
+        lang_menu.setStyleSheet(style)
+        for code, label in (("uk", "Українська (UA)"), ("en", "English (EN)")):
+            act = lang_menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(self._language == code)
+            act.triggered.connect(lambda checked=False, c=code: self.language_changed.emit(c))
+
+        pos_menu = menu.addMenu("Taskbar offset" if en else "Зсув на панелі завдань")
         pos_menu.setStyleSheet(style)
         if self._is_vertical:
-            pos_menu.addAction("Вище (-10 px)").triggered.connect(lambda: self.nudge_requested.emit(10))
-            pos_menu.addAction("Нижче (+10 px)").triggered.connect(lambda: self.nudge_requested.emit(-10))
+            pos_menu.addAction("Up (-10 px)" if en else "Вище (-10 px)").triggered.connect(lambda: self.nudge_requested.emit(10))
+            pos_menu.addAction("Down (+10 px)" if en else "Нижче (+10 px)").triggered.connect(lambda: self.nudge_requested.emit(-10))
         else:
-            pos_menu.addAction("Вліво (-10 px)").triggered.connect(lambda: self.nudge_requested.emit(10))
-            pos_menu.addAction("Вправо (+10 px)").triggered.connect(lambda: self.nudge_requested.emit(-10))
-        pos_menu.addAction("Скинути позицію").triggered.connect(lambda: self.offset_changed.emit(6))
+            pos_menu.addAction("Left (-10 px)" if en else "Вліво (-10 px)").triggered.connect(lambda: self.nudge_requested.emit(10))
+            pos_menu.addAction("Right (+10 px)" if en else "Вправо (+10 px)").triggered.connect(lambda: self.nudge_requested.emit(-10))
+        pos_menu.addAction("Reset position" if en else "Скинути позицію").triggered.connect(lambda: self.offset_changed.emit(6))
 
         menu.addSeparator()
-        act_auto = menu.addAction("Автозапуск з Windows")
+        act_auto = menu.addAction("Start with Windows" if en else "Автозапуск з Windows")
         act_auto.setCheckable(True)
         act_auto.setChecked(self._autostart)
         act_auto.toggled.connect(self.autostart_toggled.emit)
 
         menu.addSeparator()
-        menu.addAction("Вийти").triggered.connect(self.quit_requested.emit)
+        menu.addAction("Quit" if en else "Вийти").triggered.connect(self.quit_requested.emit)
         menu.exec(global_pos)
         ensure_topmost(int(self.winId()))
         QTimer.singleShot(50, lambda: ensure_topmost(int(self.winId())))
@@ -365,8 +399,9 @@ class TaskbarAlertPill(QWidget):
         else:
             fg_sub = QColor("#525252") if is_light else QColor("#b0b5bd")
 
-        info = REGION_BY_ID.get(self._status.region_id)
-        region_short = info.short_name if info else "Україна"
+        en = self._language == "en"
+        region_short = region_short_name(self._status.region_id, self._language) if self._status.region_id in REGION_BY_ID else ("Ukraine" if en else "Україна")
+        dur_txt = format_duration(self._status.changed_at, lang=self._language)
 
         if self._is_vertical:
             # Borderless vertical tile: top color-changing line + mini map + short label
@@ -382,6 +417,7 @@ class TaskbarAlertPill(QWidget):
                 is_mini=True,
                 light_mode=is_light,
                 pulse_phase=self._pulse_phase,
+                lang=self._language,
             )
 
             tf = _font("Segoe UI", 10.0, QFont.Weight.DemiBold)
@@ -393,13 +429,13 @@ class TaskbarAlertPill(QWidget):
             p.drawText(QRectF(rect.left() + 2.0, ty, rect.width() - 4.0, 14.0), Qt.AlignmentFlag.AlignCenter, elided_reg)
 
             if lvl == "alert":
-                status_txt = self._status.duration_text.replace(" год ", "г ").replace(" хв", "хв") if self._status.duration_text else "Тривога"
+                status_txt = dur_txt.replace(" год ", "г ").replace(" хв", "хв") if dur_txt else ("Alert" if en else "Тривога")
                 if len(status_txt) > 8:
-                    status_txt = "Тривога"
+                    status_txt = "Alert" if en else "Тривога"
             elif lvl == "nearby":
-                status_txt = "Поруч"
+                status_txt = "Nearby" if en else "Поруч"
             elif lvl == "clear":
-                status_txt = "Тихо"
+                status_txt = "Clear" if en else "Тихо"
             else:
                 status_txt = "..."
 
@@ -424,28 +460,28 @@ class TaskbarAlertPill(QWidget):
             is_mini=True,
             light_mode=is_light,
             pulse_phase=self._pulse_phase,
+            lang=self._language,
         )
 
         if len(region_short) > 9:
             region_short = region_short[:8] + "."
 
         if lvl == "alert":
-            dur = self._status.duration_text
-            top_text = f"{region_short} · {dur}" if dur else region_short
-            sub_text = f"Тривога ({self._status.total_active})"
+            top_text = f"{region_short} · {dur_txt}" if dur_txt else region_short
+            sub_text = f"Alert ({self._status.total_active})" if en else f"Тривога ({self._status.total_active})"
         elif lvl == "nearby":
-            top_text = f"{region_short} · поруч"
+            top_text = f"{region_short} · {'nearby' if en else 'поруч'}"
             if self._status.nearby_regions:
-                nb = REGION_BY_ID[self._status.nearby_regions[0]].short_name
+                nb = region_short_name(self._status.nearby_regions[0], self._language)
                 sub_text = f"{nb} +{len(self._status.nearby_regions) - 1}" if len(self._status.nearby_regions) > 1 else nb
             else:
-                sub_text = "Сусідній регіон"
+                sub_text = "Neighbor region" if en else "Сусідній регіон"
         elif lvl == "clear":
-            top_text = f"{region_short} · тихо"
-            sub_text = self._fetched_at.strftime("%H:%M") if self._fetched_at else "Спокійно"
+            top_text = f"{region_short} · {'clear' if en else 'тихо'}"
+            sub_text = self._fetched_at.strftime("%H:%M") if self._fetched_at else ("Calm" if en else "Спокійно")
         else:
             top_text = region_short
-            sub_text = "Оновлення"
+            sub_text = "Updating" if en else "Оновлення"
 
         tx = map_rect.right() + 5.0
         tw = rect.right() - tx - 6.0

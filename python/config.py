@@ -14,6 +14,7 @@ from pathlib import Path
 APP_NAME = "TryvogaWidget"
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 VALID_POPUP_THEMES = ("auto", "transparent", "dark", "light")
+VALID_LANGUAGES = ("uk", "en")
 
 
 def get_app_data_dir() -> Path:
@@ -59,6 +60,7 @@ class WidgetConfig:
     detected_city: str = ""
     popup_theme: str = "auto"
     collapsed: bool = False
+    language: str = "uk"
 
     @classmethod
     def load(cls) -> "WidgetConfig":
@@ -77,6 +79,8 @@ class WidgetConfig:
             if cfg.popup_theme not in VALID_POPUP_THEMES:
                 cfg.popup_theme = "auto"
             cfg.collapsed = bool(cfg.collapsed)
+            if cfg.language not in VALID_LANGUAGES:
+                cfg.language = "uk"
             return cfg
         except Exception:
             logging.getLogger(APP_NAME).exception("Failed to load config; using defaults")

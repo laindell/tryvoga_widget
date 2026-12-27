@@ -507,11 +507,76 @@ def is_in_ukraine_bbox(lat: float, lon: float) -> bool:
     return (min_lat - 0.5) <= lat <= (max_lat + 0.5) and (min_lon - 0.5) <= lon <= (max_lon + 0.5)
 
 
-def sorted_regions_for_ui() -> List[RegionInfo]:
-    """Return all 27 regions with Kyiv first, then alphabetical Ukrainian order."""
+_COUNTRY_NAMES_EN: Dict[str, str] = {
+    "POL": "Poland",
+    "SVK": "Slovakia",
+    "HUN": "Hungary",
+    "ROU": "Romania",
+    "MDA": "Moldova",
+    "BLR": "Belarus",
+    "RUS": "RF",
+}
+
+_REGION_EN: Dict[str, Tuple[str, str]] = {
+    "kyiv_city": ("Kyiv City", "Kyiv"),
+    "kyiv_oblast": ("Kyiv Oblast", "Kyiv reg."),
+    "vinnytsia": ("Vinnytsia Oblast", "Vinnytsia"),
+    "volyn": ("Volyn Oblast", "Volyn"),
+    "dnipro": ("Dnipropetrovsk Oblast", "Dnipro"),
+    "donetsk": ("Donetsk Oblast", "Donetsk"),
+    "zhytomyr": ("Zhytomyr Oblast", "Zhytomyr"),
+    "zakarpattia": ("Zakarpattia Oblast", "Zakarp."),
+    "zaporizhzhia": ("Zaporizhzhia Oblast", "Zaporizh."),
+    "ivano_frankivsk": ("Ivano-Frankivsk Oblast", "Iv.-Fr."),
+    "kirovohrad": ("Kirovohrad Oblast", "Kropyvn."),
+    "luhansk": ("Luhansk Oblast", "Luhansk"),
+    "lviv": ("Lviv Oblast", "Lviv"),
+    "mykolaiv": ("Mykolaiv Oblast", "Mykolaiv"),
+    "odesa": ("Odesa Oblast", "Odesa"),
+    "poltava": ("Poltava Oblast", "Poltava"),
+    "rivne": ("Rivne Oblast", "Rivne"),
+    "sumy": ("Sumy Oblast", "Sumy"),
+    "ternopil": ("Ternopil Oblast", "Ternopil"),
+    "kharkiv": ("Kharkiv Oblast", "Kharkiv"),
+    "kherson": ("Kherson Oblast", "Kherson"),
+    "khmelnytskyi": ("Khmelnytskyi Oblast", "Khmel."),
+    "cherkasy": ("Cherkasy Oblast", "Cherkasy"),
+    "chernivtsi": ("Chernivtsi Oblast", "Chernivtsi"),
+    "chernihiv": ("Chernihiv Oblast", "Chernihiv"),
+    "crimea": ("AR Crimea", "Crimea"),
+    "sevastopol": ("Sevastopol", "Sevast."),
+}
+
+
+def region_display_name(region_id: str, lang: str = "uk") -> str:
+    info = REGION_BY_ID.get(region_id)
+    if info is None:
+        return region_id
+    if lang == "en":
+        return _REGION_EN.get(region_id, (info.name_uk, info.short_name))[0]
+    return info.name_uk
+
+
+def region_short_name(region_id: str, lang: str = "uk") -> str:
+    info = REGION_BY_ID.get(region_id)
+    if info is None:
+        return region_id
+    if lang == "en":
+        return _REGION_EN.get(region_id, (info.name_uk, info.short_name))[1]
+    return info.short_name
+
+
+def country_display_name(country_iso: str, fallback_uk: str, lang: str = "uk") -> str:
+    if lang == "en":
+        return _COUNTRY_NAMES_EN.get(country_iso, fallback_uk)
+    return fallback_uk
+
+
+def sorted_regions_for_ui(lang: str = "uk") -> List[RegionInfo]:
+    """Return all 27 regions with Kyiv first, then alphabetical order in active language."""
     kyiv = [REGION_BY_ID["kyiv_city"], REGION_BY_ID["kyiv_oblast"]]
     rest = sorted(
         (r for r in REGIONS if r.id not in ("kyiv_city", "kyiv_oblast")),
-        key=lambda r: r.name_uk.lower(),
+        key=lambda r: region_display_name(r.id, lang).lower(),
     )
     return kyiv + rest

@@ -91,32 +91,36 @@ pub fn parse_changed_timestamp(raw: &str) -> Option<SimpleDateTime> {
     })
 }
 
-pub fn format_duration_uk(raw_changed: &str, now: Option<SimpleDateTime>) -> String {
+pub fn format_duration_lang(raw_changed: &str, now: Option<SimpleDateTime>, en: bool) -> String {
     let Some(dt) = parse_changed_timestamp(raw_changed) else {
         return String::new();
     };
     let ref_dt = now.unwrap_or_else(SimpleDateTime::now_local);
     let delta_sec = ref_dt.to_epoch_seconds() - dt.to_epoch_seconds();
     if delta_sec < 0 {
-        return "щойно".to_string();
+        return if en { "just now" } else { "щойно" }.to_string();
     }
     let minutes = delta_sec / 60;
     if minutes < 1 {
-        return "<1 хв".to_string();
+        return if en { "<1m" } else { "<1 хв" }.to_string();
     }
     if minutes < 60 {
-        return format!("{minutes} хв");
+        return if en { format!("{minutes}m") } else { format!("{minutes} хв") };
     }
     let hours = minutes / 60;
     let rem_min = minutes % 60;
     if hours < 24 {
-        if rem_min > 0 {
-            return format!("{hours} год {rem_min} хв");
+        if en {
+            return if rem_min > 0 { format!("{hours}h {rem_min}m") } else { format!("{hours}h") };
         }
-        return format!("{hours} год");
+        return if rem_min > 0 { format!("{hours} год {rem_min} хв") } else { format!("{hours} год") };
     }
     let days = hours / 24;
-    format!("{days} дн")
+    if en { format!("{days}d") } else { format!("{days} дн") }
+}
+
+pub fn format_duration_uk(raw_changed: &str, now: Option<SimpleDateTime>) -> String {
+    format_duration_lang(raw_changed, now, false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

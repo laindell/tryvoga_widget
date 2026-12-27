@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from api import RegionStatus, format_duration_uk
+from api import RegionStatus, format_duration
 from icons import (
     draw_chevron_left,
     draw_chevron_right,
@@ -40,7 +40,14 @@ from map_renderer import (
     hit_test_neighbor,
     hit_test_region,
 )
-from regions import NEIGHBORS, REGION_BY_ID, sorted_regions_for_ui
+from regions import (
+    NEIGHBORS,
+    REGION_BY_ID,
+    country_display_name,
+    region_display_name,
+    region_short_name,
+    sorted_regions_for_ui,
+)
 from theme_sync import TaskbarAppearance
 
 POPUP_WIDTH = 690
@@ -470,6 +477,8 @@ QPushButton#iconBtn {{ padding: 0px; border-radius: 8px; }}
 QPushButton#nudgeBtn {{ padding: 0px; border-radius: 6px; }}
 QPushButton#segBtn {{ padding: 0px 10px 1px 10px; font-size: 8pt; border-radius: 6px; }}
 QPushButton#segBtn:checked {{ background-color: #171717; border-color: #171717; color: #ffffff; }}
+QPushButton#langBtn {{ padding: 0px; font-size: 8pt; font-weight: 600; border-radius: 6px; }}
+QPushButton#langBtn:checked {{ background-color: #171717; border-color: #171717; color: #ffffff; }}
 QPushButton#mapZoomBtn {{
     background-color: rgba(255,255,255,0.82); color: #1f2937;
     border: 1px solid rgba(0,0,0,0.16); border-radius: 6px;
@@ -515,6 +524,8 @@ QPushButton#iconBtn {{ padding: 0px; border-radius: 8px; }}
 QPushButton#nudgeBtn {{ padding: 0px; border-radius: 6px; }}
 QPushButton#segBtn {{ padding: 0px 10px 1px 10px; font-size: 8pt; border-radius: 6px; }}
 QPushButton#segBtn:checked {{ background-color: rgba(255,255,255,0.18); border-color: rgba(255,255,255,0.34); color: #ffffff; }}
+QPushButton#langBtn {{ padding: 0px; font-size: 8pt; font-weight: 600; border-radius: 6px; }}
+QPushButton#langBtn:checked {{ background-color: rgba(255,255,255,0.18); border-color: rgba(255,255,255,0.34); color: #ffffff; }}
 QPushButton#mapZoomBtn {{
     background-color: rgba(24,26,32,0.78); color: #e5e7eb;
     border: 1px solid rgba(255,255,255,0.16); border-radius: 6px;
@@ -552,6 +563,7 @@ class UkraineMapWidget(QWidget):
         self._hovered_region_id: Optional[str] = None
         self._hovered_neighbor_id: Optional[str] = None
         self._surface = resolve_popup_surface("dark", TaskbarAppearance())
+        self._lang: str = "uk"
 
         self._zoom: float = 1.0
         self._pan_x: float = 0.0
@@ -675,12 +687,14 @@ class UkraineMapWidget(QWidget):
         selected_region_id: str,
         *,
         surface: PopupSurface,
+        lang: str = "uk",
     ) -> None:
         light_changed = surface.is_light != self._surface.is_light
         self._alerts = dict(alerts)
         self._changed_at = dict(changed_at)
         self._selected_region_id = selected_region_id
         self._surface = surface
+        self._lang = lang if lang in ("uk", "en") else "uk"
         if light_changed:
             self.apply_icon_colors(surface.is_light)
         self.update()
@@ -715,6 +729,7 @@ class UkraineMapWidget(QWidget):
             zoom=self._zoom,
             pan_x=self._pan_x,
             pan_y=self._pan_y,
+            lang=self._lang,
         )
         nb = (
             None
@@ -737,21 +752,23 @@ class UkraineMapWidget(QWidget):
             self.update()
 
         if rid:
-            info = REGION_BY_ID[rid]
+            en = self._lang == "en"
+            rname = region_display_name(rid, self._lang)
             if self._alerts.get(rid, False):
-                dur = format_duration_uk(self._changed_at.get(rid, ""))
+                dur = format_duration(self._changed_at.get(rid, ""), lang=self._lang)
                 suffix = f" · {dur}" if dur else ""
-                tip = f"{info.name_uk}\nТриває тривога{suffix}"
+                tip = f"{rname}\n{'Alert active' if en else 'Триває тривога'}{suffix}"
             else:
-                nb_alert = [REGION_BY_ID[n].short_name for n in NEIGHBORS.get(rid, []) if self._alerts.get(n, False)]
+                nb_alert = [region_short_name(n, self._lang) for n in NEIGHBORS.get(rid, []) if self._alerts.get(n, False)]
                 if nb_alert and rid == self._selected_region_id:
-                    tip = f"{info.name_uk}\nПоруч тривога: {', '.join(nb_alert)}"
+                    tip = f"{rname}\n{'Alert nearby' if en else 'Поруч тривога'}: {', '.join(nb_alert)}"
                 else:
-                    tip = f"{info.name_uk}\nТривоги немає"
-            tip += "\nКлік — обрати як мій регіон"
+                    tip = f"{rname}\n{'No alert' if en else 'Тривоги немає'}"
+            tip += "\nClick — set as my region" if en else "\nКлік — обрати як мій регіон"
             QToolTip.showText(event.globalPosition().toPoint(), tip, self)
         elif nb:
-            QToolTip.showText(event.globalPosition().toPoint(), f"{nb.country_uk}\n{nb.name}", self)
+            cname = country_display_name(nb.country_iso, nb.country_uk, self._lang)
+            QToolTip.showText(event.globalPosition().toPoint(), f"{cname}\n{nb.name}", self)
         else:
             QToolTip.hideText()
         super().mouseMoveEvent(event)
@@ -824,6 +841,7 @@ class UkraineMapWidget(QWidget):
             zoom=self._zoom,
             pan_x=self._pan_x,
             pan_y=self._pan_y,
+            lang=self._lang,
         )
         p.end()
 
@@ -882,34 +900,46 @@ class _HeaderCard(QWidget):
         self.btn_close.clicked.connect(self.close_requested.emit)
         layout.addWidget(self.btn_close, 0, Qt.AlignmentFlag.AlignVCenter)
 
-    def set_state(self, status: RegionStatus, fetched_at: Optional[datetime], demo_mode: str, surface: PopupSurface) -> None:
+    def set_state(
+        self,
+        status: RegionStatus,
+        fetched_at: Optional[datetime],
+        demo_mode: str,
+        surface: PopupSurface,
+        lang: str = "uk",
+    ) -> None:
         self._level = status.level
         self._surface = surface
         light = surface.is_light
-        info = REGION_BY_ID.get(status.region_id)
-        name = info.name_uk if info else status.region_id
-        tag = " [тест]" if demo_mode else ""
+        en = lang == "en"
+        name = region_display_name(status.region_id, lang)
+        tag = (" [demo]" if en else " [тест]") if demo_mode else ""
+        dur_txt = format_duration(status.changed_at, lang=lang)
 
         if status.level == "alert":
-            dur = f"  ·  триває {status.duration_text}" if status.duration_text else ""
-            self.lbl_title.setText(f"Повітряна тривога{tag}")
+            dur = (f"  ·  active for {dur_txt}" if en else f"  ·  триває {dur_txt}") if dur_txt else ""
+            self.lbl_title.setText(f"{'Air Raid Alert' if en else 'Повітряна тривога'}{tag}")
             self.lbl_subtitle.setText(f"{name}{dur}")
             accent = "#c42b1c" if light else "#ff7b72"
         elif status.level == "nearby":
-            nb_list = ", ".join(REGION_BY_ID[n].short_name for n in status.nearby_regions[:4])
+            nb_list = ", ".join(region_short_name(n, lang) for n in status.nearby_regions[:4])
             if len(status.nearby_regions) > 4:
                 nb_list += f" +{len(status.nearby_regions) - 4}"
-            prefix = "тривога в сусідній області" if len(status.nearby_regions) == 1 else "тривога в сусідніх областях"
-            self.lbl_title.setText(f"Тривога поруч{tag}")
+            if en:
+                prefix = "alert in neighboring region" if len(status.nearby_regions) == 1 else "alert in neighboring regions"
+                self.lbl_title.setText(f"Alert Nearby{tag}")
+            else:
+                prefix = "тривога в сусідній області" if len(status.nearby_regions) == 1 else "тривога в сусідніх областях"
+                self.lbl_title.setText(f"Тривога поруч{tag}")
             self.lbl_subtitle.setText(f"{name}  ·  {prefix}: {nb_list}")
             accent = "#8a5a00" if light else "#f2c14e"
         elif status.level == "clear":
-            self.lbl_title.setText(f"Тривоги немає{tag}")
-            self.lbl_subtitle.setText(f"{name}  ·  у вас і поруч спокійно")
+            self.lbl_title.setText(f"{'All Clear' if en else 'Тривоги немає'}{tag}")
+            self.lbl_subtitle.setText(f"{name}  ·  {'calm in your region and nearby' if en else 'у вас і поруч спокійно'}")
             accent = "#137333" if light else "#56c288"
         else:
-            self.lbl_title.setText("Немає зв'язку")
-            self.lbl_subtitle.setText(status.error or "Не вдалося отримати дані")
+            self.lbl_title.setText("No Connection" if en else "Немає зв'язку")
+            self.lbl_subtitle.setText(status.error or ("Failed to fetch data" if en else "Не вдалося отримати дані"))
             accent = "#6b7280"
 
         title_col = "#111827" if light else "#ffffff"
@@ -919,8 +949,10 @@ class _HeaderCard(QWidget):
         self.lbl_subtitle.setStyleSheet(f"color: {sub_col};")
         self.lbl_count.setStyleSheet(f"color: {accent};")
         self.lbl_updated.setStyleSheet(f"color: {upd_col};")
-        self.lbl_count.setText(f"{status.total_active} / 27 обл." if status.level != "error" else "")
-        self.lbl_updated.setText(f"оновлено {fetched_at.strftime('%H:%M')}" if fetched_at else "")
+        unit = "reg." if en else "обл."
+        self.lbl_count.setText(f"{status.total_active} / 27 {unit}" if status.level != "error" else "")
+        upd_word = "updated" if en else "оновлено"
+        self.lbl_updated.setText(f"{upd_word} {fetched_at.strftime('%H:%M')}" if fetched_at else "")
         self.btn_close.setIcon(make_icon(draw_close, "#4b5563" if light else "#e5e7eb", 14))
         self.update()
 
@@ -968,6 +1000,7 @@ class AlertMapPopup(QWidget):
     auto_geo_requested = pyqtSignal()
     refresh_requested = pyqtSignal()
     popup_theme_changed = pyqtSignal(str)
+    language_changed = pyqtSignal(str)
     collapse_toggled = pyqtSignal(bool)
     nudge_requested = pyqtSignal(int)
     sound_toggled = pyqtSignal(bool)
@@ -988,6 +1021,7 @@ class AlertMapPopup(QWidget):
 
         self._surface = resolve_popup_surface("dark", TaskbarAppearance())
         self._status_level = "error"
+        self._lang = "uk"
         self._suppress_combo = False
         self.setStyleSheet(_build_qss(self._surface))
 
@@ -1076,6 +1110,7 @@ class AlertMapPopup(QWidget):
         r1 = QHBoxLayout()
         r1.setSpacing(6)
         lbl_th = QLabel("Вікно:", self.drawer)
+        self._lbl_theme_title = lbl_th
         self._drawer_labels = [lbl_th]
         r1.addWidget(lbl_th)
 
@@ -1104,6 +1139,7 @@ class AlertMapPopup(QWidget):
 
         r1.addStretch(1)
         lbl_pos = QLabel("Зсув:", self.drawer)
+        self._lbl_pos_title = lbl_pos
         self._drawer_labels.append(lbl_pos)
         r1.addWidget(lbl_pos)
         self.btn_nudge_l = QPushButton(self.drawer)
@@ -1144,12 +1180,24 @@ class AlertMapPopup(QWidget):
         r2.addWidget(self.chk_autostart)
 
         r2.addStretch(1)
-        btn_quit = QPushButton("Вийти", self.drawer)
-        btn_quit.setObjectName("btnQuit")
-        btn_quit.setFixedHeight(26)
-        btn_quit.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_quit.clicked.connect(self.quit_requested.emit)
-        r2.addWidget(btn_quit)
+        self._lang_btns: Dict[str, QPushButton] = {}
+        for code, txt in (("uk", "UA"), ("en", "EN")):
+            lb = QPushButton(txt, self.drawer)
+            lb.setObjectName("langBtn")
+            lb.setCheckable(True)
+            lb.setFixedSize(34, 24)
+            lb.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            lb.clicked.connect(lambda checked=False, c=code: self.language_changed.emit(c))
+            self._lang_btns[code] = lb
+            r2.addWidget(lb)
+
+        r2.addSpacing(2)
+        self.btn_quit = QPushButton("Вийти", self.drawer)
+        self.btn_quit.setObjectName("btnQuit")
+        self.btn_quit.setFixedHeight(26)
+        self.btn_quit.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_quit.clicked.connect(self.quit_requested.emit)
+        r2.addWidget(self.btn_quit)
         dlay.addLayout(r2)
 
         root.addWidget(self.drawer)
@@ -1205,8 +1253,14 @@ class AlertMapPopup(QWidget):
         appearance: Optional[TaskbarAppearance] = None,
         popup_theme: str = "auto",
         collapsed: bool = False,
+        language: str = "uk",
     ) -> None:
         app = appearance or TaskbarAppearance()
+        lang = language if language in ("uk", "en") else "uk"
+        en = lang == "en"
+        lang_changed = lang != self._lang
+        self._lang = lang
+
         new_surface = resolve_popup_surface(popup_theme, app)
         if new_surface != self._surface:
             self._surface = new_surface
@@ -1215,32 +1269,80 @@ class AlertMapPopup(QWidget):
             self._apply_icon_colors(new_surface)
 
         self._status_level = status.level
-        self.header.set_state(status, fetched_at, demo_mode, self._surface)
-        self.map_widget.update_data(alerts, changed_at, status.region_id, surface=self._surface)
+        self.header.set_state(status, fetched_at, demo_mode, self._surface, lang=lang)
+        self.map_widget.update_data(alerts, changed_at, status.region_id, surface=self._surface, lang=lang)
 
         self._suppress_combo = True
+        if lang_changed:
+            self.combo_region.clear()
+            for reg in sorted_regions_for_ui(lang):
+                self.combo_region.addItem(region_display_name(reg.id, lang), reg.id)
         idx = self.combo_region.findData(status.region_id)
         if idx >= 0:
             self.combo_region.setCurrentIndex(idx)
         self._suppress_combo = False
 
+        leg_texts = (
+            ("Alert", "Nearby", "Your region (clear)", "Clear")
+            if en
+            else ("Тривога", "Поруч", "Ваш регіон (тихо)", "Тихо")
+        )
+        for lbl, txt in zip(self._legend_labels, leg_texts):
+            lbl.setText(txt)
+
+        self.btn_geo.setText("Auto-geo" if en else "Авто-гео")
+        self.btn_refresh.setToolTip("Refresh data" if en else "Оновити дані")
+        self.btn_settings.setToolTip("Settings & region" if en else "Налаштування та вибір регіону")
+        self._lbl_theme_title.setText("Win:" if en else "Вікно:")
+        theme_map = (
+            {"auto": "Auto", "transparent": "Glass", "dark": "Dark", "light": "Light"}
+            if en
+            else {"auto": "Авто", "transparent": "Прозоре", "dark": "Темне", "light": "Світле"}
+        )
+        for key, btn in self._theme_btns.items():
+            btn.setText(theme_map[key])
+            btn.blockSignals(True)
+            btn.setChecked(key == popup_theme)
+            btn.blockSignals(False)
+
+        self._lbl_pos_title.setText("Pos:" if en else "Зсув:")
+        self.btn_nudge_l.setToolTip("Move left" if en else "Зсунути лівіше")
+        self.btn_nudge_r.setToolTip("Move right" if en else "Зсунути правіше")
+        self.chk_sound.setText("Alert sound" if en else "Звук тривоги")
+        self.chk_collapse.setText("Collapse to line" if en else "Згорнути в лінію")
+        self.chk_autostart.setText("Start with Windows" if en else "Автозапуск з Windows")
+        self.btn_quit.setText("Quit" if en else "Вийти")
+
+        for code, lbtn in self._lang_btns.items():
+            lbtn.blockSignals(True)
+            lbtn.setChecked(code == lang)
+            lbtn.blockSignals(False)
+
         self.btn_geo.blockSignals(True)
         self.btn_geo.setChecked(auto_geo)
         self.btn_geo.blockSignals(False)
 
-        self.lbl_detected.setText(app.source_label)
+        src_lbl = app.source_label
+        if en:
+            src_lbl = (
+                src_lbl.replace("Прозора", "Clear")
+                .replace("Розмиття", "Blur")
+                .replace("Акрил", "Acrylic")
+                .replace("Суцільна", "Opaque")
+                .replace("Звичайна", "Normal")
+                .replace("знайдено", "found")
+                .replace("Акцент", "Accent")
+                .replace("Світла", "Light")
+                .replace("Темна", "Dark")
+            )
+        self.lbl_detected.setText(src_lbl)
 
         if geo_note:
             self.lbl_geo_note.setText(geo_note)
         elif auto_geo and detected_city:
-            self.lbl_geo_note.setText(f"Локація: {detected_city}")
+            self.lbl_geo_note.setText(f"{'Location' if en else 'Локація'}: {detected_city}")
         else:
             self.lbl_geo_note.setText("")
-
-        for key, btn in self._theme_btns.items():
-            btn.blockSignals(True)
-            btn.setChecked(key == popup_theme)
-            btn.blockSignals(False)
 
         self.lbl_offset.setText(f"{offset_x} px")
 

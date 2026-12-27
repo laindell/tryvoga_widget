@@ -387,7 +387,7 @@ def test_map_zoom_pan_and_hit_test(tmp_path: Path) -> None:
     )
 
     snap = parse_ubilling_payload(SAMPLE_UBILLING_PAYLOAD)
-    st = evaluate_region_status("rivne", snap)
+    st = evaluate_region_status("kyiv_city", snap)
     popup = AlertMapPopup()
     popup.update_state(
         st,
@@ -483,3 +483,41 @@ def test_popup_textured_diagonal_wash() -> None:
     assert tr_a.alpha() == 0
     assert br_a.alpha() == 0
     assert bl_a.red() > bl_a.green() + 60 and bl_a.red() > bl_a.blue() + 60  # red
+
+
+def test_english_language_switch(tmp_path: Path) -> None:
+    from api import format_duration
+    from regions import country_display_name, region_display_name
+
+    _ensure_qapp()
+    now = datetime(2026, 12, 27, 20, 0, 0)
+    assert format_duration("2026-12-27 19:45:00", now=now, lang="en") == "15m"
+    assert format_duration("2026-12-27 17:35:00", now=now, lang="en") == "2h 25m"
+    assert region_display_name("kyiv_city", "en") == "Kyiv City"
+    assert country_display_name("POL", "Польща", "en") == "Poland"
+
+    snap = parse_ubilling_payload(SAMPLE_UBILLING_PAYLOAD)
+    st = evaluate_region_status("kyiv_city", snap)
+    popup = AlertMapPopup()
+    popup.set_drawer_open(True)
+    popup.update_state(
+        st,
+        snap.alerts,
+        snap.changed_at,
+        snap.fetched_at,
+        auto_geo=True,
+        detected_city="Rivne",
+        geo_note="",
+        demo_mode="",
+        offset_x=6,
+        sound_enabled=False,
+        autostart=False,
+        appearance=TaskbarAppearance(bg_rgb=(243, 243, 243), is_light=True, source_label="Windows 11 · Світла"),
+        popup_theme="light",
+        language="en",
+    )
+    assert popup.header.lbl_title.text() == "Alert Nearby"
+    assert popup.btn_quit.text() == "Quit"
+    assert popup.btn_geo.text() == "Auto-geo"
+    assert popup._lang_btns["en"].isChecked()
+    assert popup.grab().save(str(tmp_path / "popup_en_light.png"))

@@ -76,25 +76,32 @@ def parse_changed_timestamp(raw: str) -> Optional[datetime]:
     return None
 
 
-def format_duration_uk(raw_changed: str, now: Optional[datetime] = None) -> str:
+def format_duration(raw_changed: str, now: Optional[datetime] = None, lang: str = "uk") -> str:
     dt = parse_changed_timestamp(raw_changed)
     if dt is None:
         return ""
     ref = now or _now_kyiv()
     delta_sec = int((ref - dt).total_seconds())
+    en = lang == "en"
     if delta_sec < 0:
-        return "щойно"
+        return "just now" if en else "щойно"
     minutes = delta_sec // 60
     if minutes < 1:
-        return "<1 хв"
+        return "<1m" if en else "<1 хв"
     if minutes < 60:
-        return f"{minutes} хв"
+        return f"{minutes}m" if en else f"{minutes} хв"
     hours = minutes // 60
     rem_min = minutes % 60
     if hours < 24:
+        if en:
+            return f"{hours}h {rem_min}m" if rem_min else f"{hours}h"
         return f"{hours} год {rem_min} хв" if rem_min else f"{hours} год"
     days = hours // 24
-    return f"{days} дн"
+    return f"{days}d" if en else f"{days} дн"
+
+
+def format_duration_uk(raw_changed: str, now: Optional[datetime] = None) -> str:
+    return format_duration(raw_changed, now=now, lang="uk")
 
 
 def parse_ubilling_payload(data: dict) -> AlertSnapshot:

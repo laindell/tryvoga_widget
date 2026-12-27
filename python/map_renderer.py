@@ -15,6 +15,7 @@ from regions import (
     load_country_borders,
     load_map_geometry,
     load_neighbor_regions,
+    region_short_name,
 )
 
 # Latitude correction factor so Ukraine renders in realistic geographic proportions.
@@ -24,14 +25,14 @@ MIN_MAP_ZOOM = 0.65
 MAX_MAP_ZOOM = 4.0
 
 # Subtle country reference labels placed in surrounding margins outside Ukraine.
-_COUNTRY_LABELS: Tuple[Tuple[str, float, float], ...] = (
-    ("Польща", 20.6, 51.4),
-    ("Білорусь", 28.0, 53.3),
-    ("РФ", 41.2, 50.8),
-    ("Молдова", 28.3, 47.0),
-    ("Румунія", 25.0, 46.1),
-    ("Угорщина", 20.4, 47.3),
-    ("Словаччина", 20.8, 48.9),
+_COUNTRY_LABELS: Tuple[Tuple[str, str, float, float], ...] = (
+    ("Польща", "Poland", 20.6, 51.4),
+    ("Білорусь", "Belarus", 28.0, 53.3),
+    ("РФ", "RF", 41.2, 50.8),
+    ("Молдова", "Moldova", 28.3, 47.0),
+    ("Румунія", "Romania", 25.0, 46.1),
+    ("Угорщина", "Hungary", 20.4, 47.3),
+    ("Словаччина", "Slovakia", 20.8, 48.9),
 )
 
 DARK_MAP_PALETTE: Dict[str, QColor] = {
@@ -224,6 +225,7 @@ def draw_ukraine_map(
     zoom: float = 1.0,
     pan_x: float = 0.0,
     pan_y: float = 0.0,
+    lang: str = "uk",
 ) -> None:
     """Render Ukraine map (and optional neighboring country context) onto `painter`."""
     painter.save()
@@ -280,10 +282,14 @@ def draw_ukraine_map(
         c_font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(c_font)
         painter.setPen(pal["ext_label"])
-        for cname, clon, clat in _COUNTRY_LABELS:
+        for cname_uk, cname_en, clon, clat in _COUNTRY_LABELS:
             pt = proj.project(clon, clat)
             if rect.contains(pt):
-                painter.drawText(QRectF(pt.x() - 44, pt.y() - 8, 88, 16), Qt.AlignmentFlag.AlignCenter, cname)
+                painter.drawText(
+                    QRectF(pt.x() - 44, pt.y() - 8, 88, 16),
+                    Qt.AlignmentFlag.AlignCenter,
+                    cname_en if lang == "en" else cname_uk,
+                )
 
     # 2. Ukraine oblasts ON TOP
     polys_map = _build_polygons(proj)
@@ -409,7 +415,7 @@ def draw_ukraine_map(
             if info.is_city_marker:
                 continue
             pt = proj.project(info.lon + (0.18 if rid == "rivne" else 0.0), info.lat)
-            text = info.short_name
+            text = region_short_name(rid, lang)
             is_alert = bool(alerts.get(rid, False))
             is_selected = rid == selected_region_id
             if is_alert:
@@ -474,9 +480,10 @@ def draw_ukraine_map(
             on_red = is_alert or bool(alerts.get("kyiv_oblast", False))
             fg = QColor("#ffffff") if on_red else (pal["label_sel"] if is_selected else pal["label_calm"])
             sh = QColor(0, 0, 0, 185) if on_red else pal["label_shadow"]
+            kyiv_lbl = "Kyiv" if lang == "en" else "Київ"
             painter.setPen(sh)
-            painter.drawText(label_rect.translated(1, 1), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "Київ")
+            painter.drawText(label_rect.translated(1, 1), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, kyiv_lbl)
             painter.setPen(fg)
-            painter.drawText(label_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "Київ")
+            painter.drawText(label_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, kyiv_lbl)
 
     painter.restore()

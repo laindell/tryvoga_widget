@@ -16,6 +16,7 @@ pub const APP_NAME: &str = "TryvogaWidget";
 const SHORTCUT_NAME: &str = "Віджет Тривога.lnk";
 const RUN_REG_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const VALID_POPUP_THEMES: &[&str] = &["auto", "transparent", "dark", "light"];
+const VALID_LANGUAGES: &[&str] = &["uk", "en"];
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 
 static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -85,6 +86,9 @@ fn default_poll_sec() -> u32 {
 fn default_popup_theme() -> String {
     "auto".to_string()
 }
+fn default_language() -> String {
+    "uk".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WidgetConfig {
@@ -106,6 +110,8 @@ pub struct WidgetConfig {
     pub popup_theme: String,
     #[serde(default)]
     pub collapsed: bool,
+    #[serde(default = "default_language")]
+    pub language: String,
 }
 
 impl Default for WidgetConfig {
@@ -120,6 +126,7 @@ impl Default for WidgetConfig {
             detected_city: String::new(),
             popup_theme: "auto".to_string(),
             collapsed: false,
+            language: "uk".to_string(),
         }
     }
 }
@@ -148,6 +155,13 @@ impl WidgetConfig {
         if !VALID_POPUP_THEMES.contains(&self.popup_theme.as_str()) {
             self.popup_theme = "auto".to_string();
         }
+        if !VALID_LANGUAGES.contains(&self.language.as_str()) {
+            self.language = "uk".to_string();
+        }
+    }
+
+    pub fn is_en(&self) -> bool {
+        self.language == "en"
     }
 
     pub fn save(&self) {

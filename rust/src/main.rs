@@ -50,7 +50,7 @@ use api::{
 use config::{is_autostart_enabled, log_info, log_warn, set_autostart, to_wide_null, WidgetConfig};
 use d2d::D2dContext;
 use map_renderer::hit_test_region;
-use regions::{region_by_id, sorted_regions_for_ui};
+use regions::{region_by_id, sorted_regions_for_ui_lang};
 use taskbar::{
     apply_no_activate_style, compute_popup_geometry, compute_taskbar_layout, enable_per_monitor_dpi,
     ensure_topmost, get_pill_sample_point_phys, is_fullscreen_app_active, TaskbarLayout,
@@ -80,6 +80,8 @@ const MENU_NUDGE_DEC: usize = 120;
 const MENU_NUDGE_INC: usize = 121;
 const MENU_POS_RESET: usize = 122;
 const MENU_AUTOSTART: usize = 130;
+const MENU_LANG_UK: usize = 135;
+const MENU_LANG_EN: usize = 136;
 const MENU_QUIT: usize = 140;
 const MENU_REGION_BASE: usize = 1000;
 
@@ -208,6 +210,7 @@ fn render_pill(app: &mut AppState) {
     let empty = HashMap::new();
     let alerts = app.snapshot.as_ref().map(|s| &s.alerts).unwrap_or(&empty);
     let fetched = app.snapshot.as_ref().and_then(|s| s.fetched_at);
+    let en = app.cfg.is_en();
     app.pill_renderer.render(
         &app.d2d,
         app.pill_hwnd,
@@ -218,12 +221,14 @@ fn render_pill(app: &mut AppState) {
         &app.appearance,
         app.cfg.collapsed,
         app.pill_hovered,
+        en,
     );
+    let rname = region_by_id(status.region_id).map(|r| r.display_name(en)).unwrap_or("");
     let tip = match status.level {
-        AlertLevel::Alert => format!("Тривога: {}", region_by_id(status.region_id).map(|r| r.name_uk).unwrap_or("")),
-        AlertLevel::Nearby => format!("Поруч тривога: {}", region_by_id(status.region_id).map(|r| r.name_uk).unwrap_or("")),
-        AlertLevel::Clear => format!("Спокійно: {}", region_by_id(status.region_id).map(|r| r.name_uk).unwrap_or("")),
-        AlertLevel::Error => "Віджет Тривога".to_string(),
+        AlertLevel::Alert => if en { format!("Alert: {rname}") } else { format!("Тривога: {rname}") },
+        AlertLevel::Nearby => if en { format!("Alert nearby: {rname}") } else { format!("Поруч тривога: {rname}") },
+        AlertLevel::Clear => if en { format!("All clear: {rname}") } else { format!("Спокійно: {rname}") },
+        AlertLevel::Error => if en { "Alert Widget" } else { "Віджет Тривога" }.to_string(),
     };
     update_tray_icon(app, status.level, &tip, false);
 }
@@ -431,10 +436,12 @@ fn apply_action_menu(app: &mut AppState, cmd: usize) {
                 render_all(app);
             }
         }
+        MENU_LANG_UK => { app.cfg.language = "uk".into(); app.cfg.save(); render_all(app); }
+        MENU_LANG_EN => { app.cfg.language = "en".into(); app.cfg.save(); render_all(app); }
         MENU_QUIT => {}
         c if c >= MENU_REGION_BASE => {
             let idx = c - MENU_REGION_BASE;
-            let regs = sorted_regions_for_ui();
+            let regs = sorted_regions_for_ui_lang(app.cfg.is_en());
             if let Some(r) = regs.get(idx) {
                 app.cfg.region_id = r.id.to_string();
                 app.cfg.auto_geo = false;
@@ -450,9 +457,9 @@ fn apply_action_menu(app: &mut AppState, cmd: usize) {
 fn show_context_menu(owner: HWND) {
     let info = with_app(|a| {
         a.menu_open = true;
-        (a.cfg.collapsed, a.cfg.popup_theme.clone(), a.cfg.autostart, a.layout.is_vertical)
+        (a.cfg.collapsed, a.cfg.popup_theme.clone(), a.cfg.autostart, a.layout.is_vertical, a.cfg.is_en())
     });
-    let Some((collapsed, theme, autostart, is_v)) = info else { return };
+    let Some((collapsed, theme, autostart, is_v, en)) = info else { return };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let add_item = |m, id, label: &str, checked: bool| {
@@ -460,36 +467,53 @@ fn show_context_menu(owner: HWND) {
             let flags = MF_STRING | if checked { MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(m, flags, id, PCWSTR(w.as_ptr()));
         };
-        add_item(menu, MENU_OPEN, "Відкрити карту тривог", false);
-        add_item(menu, MENU_COLLAPSE, if collapsed { "Розгорнути віджет" } else { "Згорнути в лінію" }, false);
-        add_item(menu, MENU_REFRESH, "Оновити зараз", false);
-        add_item(menu, MENU_GEO, "Визначити за геолокацією", false);
+        add_item(menu, MENU_OPEN, if en { "Open alert map" } else { "Відкрити карту тривог" }, false);
+        add_item(
+            menu,
+            MENU_COLLAPSE,
+            if collapsed {
+                if en { "Expand widget" } else { "Розгорнути віджет" }
+            } else if en {
+                "Collapse to line"
+            } else {
+                "Згорнути в лінію"
+            },
+            false,
+        );
+        add_item(menu, MENU_REFRESH, if en { "Refresh now" } else { "Оновити зараз" }, false);
+        add_item(menu, MENU_GEO, if en { "Detect location" } else { "Визначити за геолокацією" }, false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
         if let Ok(win_sub) = CreatePopupMenu() {
-            add_item(win_sub, MENU_THEME_AUTO, "Авто (під панель)", theme == "auto");
-            add_item(win_sub, MENU_THEME_TRANS, "Прозоре", theme == "transparent");
-            add_item(win_sub, MENU_THEME_DARK, "Темне", theme == "dark");
-            add_item(win_sub, MENU_THEME_LIGHT, "Світле", theme == "light");
-            let w = to_wide_null("Стиль вікна");
+            add_item(win_sub, MENU_THEME_AUTO, if en { "Auto (match taskbar)" } else { "Авто (під панель)" }, theme == "auto");
+            add_item(win_sub, MENU_THEME_TRANS, if en { "Transparent" } else { "Прозоре" }, theme == "transparent");
+            add_item(win_sub, MENU_THEME_DARK, if en { "Dark" } else { "Темне" }, theme == "dark");
+            add_item(win_sub, MENU_THEME_LIGHT, if en { "Light" } else { "Світле" }, theme == "light");
+            let w = to_wide_null(if en { "Window style" } else { "Стиль вікна" });
             let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_POPUP, win_sub.0 as usize, PCWSTR(w.as_ptr()));
+        }
+        if let Ok(lang_sub) = CreatePopupMenu() {
+            add_item(lang_sub, MENU_LANG_UK, "Українська (UA)", !en);
+            add_item(lang_sub, MENU_LANG_EN, "English (EN)", en);
+            let w = to_wide_null("Мова / Language");
+            let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_POPUP, lang_sub.0 as usize, PCWSTR(w.as_ptr()));
         }
         if let Ok(pos_sub) = CreatePopupMenu() {
             if is_v {
-                add_item(pos_sub, MENU_NUDGE_INC, "Вище (-10 px)", false);
-                add_item(pos_sub, MENU_NUDGE_DEC, "Нижче (+10 px)", false);
+                add_item(pos_sub, MENU_NUDGE_INC, if en { "Up (-10 px)" } else { "Вище (-10 px)" }, false);
+                add_item(pos_sub, MENU_NUDGE_DEC, if en { "Down (+10 px)" } else { "Нижче (+10 px)" }, false);
             } else {
-                add_item(pos_sub, MENU_NUDGE_INC, "Вліво (-10 px)", false);
-                add_item(pos_sub, MENU_NUDGE_DEC, "Вправо (+10 px)", false);
+                add_item(pos_sub, MENU_NUDGE_INC, if en { "Left (-10 px)" } else { "Вліво (-10 px)" }, false);
+                add_item(pos_sub, MENU_NUDGE_DEC, if en { "Right (+10 px)" } else { "Вправо (+10 px)" }, false);
             }
-            add_item(pos_sub, MENU_POS_RESET, "Скинути позицію", false);
-            let w = to_wide_null("Зсув на панелі завдань");
+            add_item(pos_sub, MENU_POS_RESET, if en { "Reset position" } else { "Скинути позицію" }, false);
+            let w = to_wide_null(if en { "Taskbar offset" } else { "Зсув на панелі завдань" });
             let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_POPUP, pos_sub.0 as usize, PCWSTR(w.as_ptr()));
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        add_item(menu, MENU_AUTOSTART, "Автозапуск з Windows", autostart);
+        add_item(menu, MENU_AUTOSTART, if en { "Start with Windows" } else { "Автозапуск з Windows" }, autostart);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        add_item(menu, MENU_QUIT, "Вийти", false);
+        add_item(menu, MENU_QUIT, if en { "Quit" } else { "Вийти" }, false);
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -510,15 +534,15 @@ fn show_context_menu(owner: HWND) {
 }
 
 fn show_region_dropdown(popup_hwnd: HWND, anchor_x_phys: i32, anchor_y_phys: i32) {
-    let cur_id = with_app(|a| {
+    let info = with_app(|a| {
         a.menu_open = true;
-        a.cfg.region_id.clone()
+        (a.cfg.region_id.clone(), a.cfg.is_en())
     });
-    let Some(cur_id) = cur_id else { return };
+    let Some((cur_id, en)) = info else { return };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        for (idx, reg) in sorted_regions_for_ui().iter().enumerate() {
-            let w = to_wide_null(reg.name_uk);
+        for (idx, reg) in sorted_regions_for_ui_lang(en).iter().enumerate() {
+            let w = to_wide_null(reg.display_name(en));
             let flags = MF_STRING | if reg.id == cur_id { MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(menu, flags, MENU_REGION_BASE + idx, PCWSTR(w.as_ptr()));
         }
@@ -886,6 +910,8 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     }
                     PopupHit::ChkCollapse => { apply_action_menu(a, MENU_COLLAPSE); ClickOut::None }
                     PopupHit::ChkAutostart => { apply_action_menu(a, MENU_AUTOSTART); ClickOut::None }
+                    PopupHit::LangUk => { apply_action_menu(a, MENU_LANG_UK); ClickOut::None }
+                    PopupHit::LangEn => { apply_action_menu(a, MENU_LANG_EN); ClickOut::None }
                     PopupHit::Quit => ClickOut::Quit(a.pill_hwnd),
                     PopupHit::Map => {
                         a.popup.drag_active = true;
@@ -1220,5 +1246,21 @@ mod tests {
         assert_eq!(alpha_at(&wa, 12, 12), 0);
         assert_eq!(alpha_at(&wa, gw - 12, 12), 0);
         assert_eq!(alpha_at(&wa, gw - 12, gh - 12), 0);
+    }
+
+    #[test]
+    fn test_english_localization_and_duration() {
+        use crate::api::format_duration_lang;
+        let now = SimpleDateTime { year: 2026, month: 12, day: 27, hour: 20, minute: 0, second: 0 };
+        assert_eq!(format_duration_lang("2026-12-27 19:59:40", Some(now), true), "<1m");
+        assert_eq!(format_duration_lang("2026-12-27 19:45:00", Some(now), true), "15m");
+        assert_eq!(format_duration_lang("2026-12-27 18:00:00", Some(now), true), "2h");
+        assert_eq!(format_duration_lang("2026-12-27 17:35:00", Some(now), true), "2h 25m");
+        assert_eq!(format_duration_lang("2026-12-25 20:00:00", Some(now), true), "2d");
+        let kc = region_by_id("kyiv_city").unwrap();
+        assert_eq!(kc.display_name(true), "Kyiv City");
+        assert_eq!(kc.display_short(true), "Kyiv");
+        assert_eq!(regions::country_display("POL", "Польща", true), "Poland");
+        assert_eq!(sorted_regions_for_ui_lang(true).len(), 27);
     }
 }
