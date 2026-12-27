@@ -13,6 +13,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 pub const APP_NAME: &str = "TryvogaWidget";
+const SHORTCUT_NAME: &str = "Віджет Тривога.lnk";
 const RUN_REG_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const VALID_POPUP_THEMES: &[&str] = &["auto", "transparent", "dark", "light"];
 const MAX_LOG_BYTES: u64 = 512 * 1024;
@@ -167,6 +168,26 @@ impl WidgetConfig {
     }
 }
 
+pub fn get_startup_shortcut_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData").join("Roaming")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("Startup")
+        .join(SHORTCUT_NAME)
+}
+
+fn remove_legacy_startup_shortcut() {
+    let lnk = get_startup_shortcut_path();
+    if lnk.exists() {
+        let _ = fs::remove_file(&lnk);
+    }
+}
+
 pub fn is_autostart_enabled() -> bool {
     let sub = to_wide_null(RUN_REG_PATH);
     let val = to_wide_null(APP_NAME);
@@ -192,6 +213,8 @@ pub fn is_autostart_enabled() -> bool {
 }
 
 pub fn set_autostart(enabled: bool) -> bool {
+    // Remove legacy Startup folder shortcut so Task Manager reads PE metadata directly from Run key
+    remove_legacy_startup_shortcut();
     let sub = to_wide_null(RUN_REG_PATH);
     let val = to_wide_null(APP_NAME);
     unsafe {
