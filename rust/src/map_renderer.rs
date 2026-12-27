@@ -147,6 +147,7 @@ impl Default for LodMode {
 pub enum TerritoryStatus {
     Clear,
     Nearby,
+    Warning,
     PartialAlert,
     Alert,
     NoData,
@@ -384,7 +385,7 @@ const DARK_PAL: MapPalette = MapPalette {
     alert_border: Rgba::hex(0x6e221e, 1.0),
     alert_sel: Rgba::hex(0xd9443b, 1.0),
     alert_sel_border: Rgba::hex(0xffd6d3, 1.0),
-    nearby_border: Rgba::hex(0xf2c14e, 1.0),
+    nearby_border: Rgba::hex(0xb77cff, 1.0),
     marker_calm: Rgba::hex(0x6b7280, 1.0),
     label_calm: Rgba::u8(220, 224, 230, 175),
     label_sel: Rgba::hex(0xffffff, 1.0),
@@ -411,7 +412,7 @@ const LIGHT_PAL: MapPalette = MapPalette {
     alert_border: Rgba::hex(0x9e2419, 1.0),
     alert_sel: Rgba::hex(0xc42b1c, 1.0),
     alert_sel_border: Rgba::hex(0xffffff, 1.0),
-    nearby_border: Rgba::hex(0x8a5a00, 1.0),
+    nearby_border: Rgba::hex(0x7c3aed, 1.0),
     marker_calm: Rgba::hex(0x6b7280, 1.0),
     label_calm: Rgba::u8(38, 42, 49, 195),
     label_sel: Rgba::hex(0x111827, 1.0),
@@ -436,6 +437,8 @@ pub struct MultiLevelPalette {
     pub clear_sel_border: Rgba,
     pub nearby_fill: Rgba,
     pub nearby_border: Rgba,
+    pub warning_fill: Rgba,
+    pub warning_border: Rgba,
     pub partial_alert_fill: Rgba,
     pub partial_alert_border: Rgba,
     pub alert_fill: Rgba,
@@ -464,8 +467,10 @@ pub const DARK_MULTILEVEL_PAL: MultiLevelPalette = MultiLevelPalette {
     clear_border: Rgba::hex(0x424247, 1.0),
     clear_sel_fill: Rgba::hex(0x214135, 1.0),
     clear_sel_border: Rgba::hex(0x56c288, 1.0),
-    nearby_fill: Rgba::hex(0x59461d, 1.0),
-    nearby_border: Rgba::hex(0xf2c14e, 1.0),
+    nearby_fill: Rgba::hex(0x412d66, 1.0),
+    nearby_border: Rgba::hex(0xb77cff, 1.0),
+    warning_fill: Rgba::hex(0x6e5a1e, 1.0),
+    warning_border: Rgba::hex(0xf2c14e, 1.0),
     partial_alert_fill: Rgba::hex(0x96472c, 1.0),
     partial_alert_border: Rgba::hex(0xd97745, 1.0),
     alert_fill: Rgba::hex(0xb83932, 1.0),
@@ -494,8 +499,10 @@ pub const LIGHT_MULTILEVEL_PAL: MultiLevelPalette = MultiLevelPalette {
     clear_border: Rgba::hex(0xb4bcc8, 1.0),
     clear_sel_fill: Rgba::hex(0xccead9, 1.0),
     clear_sel_border: Rgba::hex(0x137333, 1.0),
-    nearby_fill: Rgba::hex(0xf5e2a8, 1.0),
-    nearby_border: Rgba::hex(0xb7791f, 1.0),
+    nearby_fill: Rgba::hex(0xe9ddff, 1.0),
+    nearby_border: Rgba::hex(0x7c3aed, 1.0),
+    warning_fill: Rgba::hex(0xf5e2a8, 1.0),
+    warning_border: Rgba::hex(0xb7791f, 1.0),
     partial_alert_fill: Rgba::hex(0xe07b42, 1.0),
     partial_alert_border: Rgba::hex(0xa64b1c, 1.0),
     alert_fill: Rgba::hex(0xd93829, 1.0),
@@ -523,6 +530,7 @@ pub fn status_fill_color(pal: &MultiLevelPalette, status: TerritoryStatus, is_se
         (TerritoryStatus::Alert, true) => pal.alert_sel_fill,
         (TerritoryStatus::Alert, false) => pal.alert_fill,
         (TerritoryStatus::PartialAlert, _) => pal.partial_alert_fill,
+        (TerritoryStatus::Warning, _) => pal.warning_fill,
         (TerritoryStatus::Nearby, _) => pal.nearby_fill,
         (TerritoryStatus::Clear, true) => pal.clear_sel_fill,
         (TerritoryStatus::Clear, false) => pal.clear_fill,
@@ -535,6 +543,7 @@ pub fn status_border_color(pal: &MultiLevelPalette, status: TerritoryStatus, is_
         (TerritoryStatus::Alert, true) => pal.alert_sel_border,
         (TerritoryStatus::Alert, false) => pal.alert_border,
         (TerritoryStatus::PartialAlert, _) => pal.partial_alert_border,
+        (TerritoryStatus::Warning, _) => pal.warning_border,
         (TerritoryStatus::Nearby, _) => pal.nearby_border,
         (TerritoryStatus::Clear, true) => pal.clear_sel_border,
         (TerritoryStatus::Clear, false) => pal.clear_border,
@@ -1981,6 +1990,7 @@ pub fn draw_multilevel_map(
         let mut fill = match st {
             TerritoryStatus::Alert => pal.alert_sel_fill,
             TerritoryStatus::PartialAlert => pal.partial_alert_fill,
+            TerritoryStatus::Warning => pal.warning_border,
             TerritoryStatus::Nearby => pal.nearby_border,
             TerritoryStatus::Clear if is_sel => pal.clear_sel_border,
             TerritoryStatus::Clear => pal.marker_calm,
@@ -2049,7 +2059,7 @@ pub fn draw_multilevel_map(
                 4
             } else if is_hov {
                 3
-            } else if matches!(st, TerritoryStatus::Alert | TerritoryStatus::PartialAlert) {
+            } else if matches!(st, TerritoryStatus::Alert | TerritoryStatus::PartialAlert | TerritoryStatus::Warning) {
                 2
             } else {
                 1
@@ -2329,7 +2339,7 @@ pub fn draw_ukraine_map(
             } else if is_neighbor && is_alert && !sel_alert {
                 (
                     mini_alert_fill,
-                    if light_mode { Rgba::hex(0x9a6700, 1.0) } else { Rgba::hex(0xf2c14e, 1.0) },
+                    if light_mode { Rgba::hex(0x7c3aed, 1.0) } else { Rgba::hex(0xb77cff, 1.0) },
                     0.7,
                 )
             } else if is_alert {
@@ -2765,6 +2775,7 @@ mod tests {
             for st in [
                 TerritoryStatus::Clear,
                 TerritoryStatus::Nearby,
+                TerritoryStatus::Warning,
                 TerritoryStatus::PartialAlert,
                 TerritoryStatus::Alert,
                 TerritoryStatus::NoData,

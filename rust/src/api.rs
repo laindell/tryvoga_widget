@@ -1,5 +1,6 @@
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::Networking::WinHttp::{
@@ -10,6 +11,7 @@ use windows::Win32::Networking::WinHttp::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
+use crate::alerts_in_ua_provider::AlertsInUaProvider;
 use crate::config::{log_warn, to_wide_null};
 use crate::provider::{
     AlertProvider, FetchOptions, ProviderResponse, ProviderSourceInfo, TerritoryAlertState,
@@ -128,6 +130,7 @@ pub fn format_duration_uk(raw_changed: &str, now: Option<SimpleDateTime>) -> Str
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertLevel {
     Alert,
+    Warning,
     Nearby,
     Clear,
     NoData,
@@ -175,7 +178,7 @@ impl AlertSnapshot {
             };
             states.insert(info.id, rec.state);
             match rec.state {
-                TerritoryAlertState::Alert | TerritoryAlertState::PartialAlert => {
+                TerritoryAlertState::Alert | TerritoryAlertState::PartialAlert | TerritoryAlertState::Warning => {
                     alerts.insert(info.id, true);
                 }
                 TerritoryAlertState::Clear => {
@@ -282,20 +285,21 @@ pub fn evaluate_region_status(
     let total_active = snap
         .states
         .values()
-        .filter(|s| s.is_alert())
+        .filter(|s| s.is_active_threat())
         .count();
     let changed_raw = snap.changed_at.get(rid).cloned().unwrap_or_default();
     let own_state = snap.state_for_widget_id(rid);
     let nearby: Vec<&'static str> = neighbors_of(rid)
         .iter()
         .copied()
-        .filter(|nid| snap.state_for_widget_id(nid).is_alert())
+        .filter(|nid| snap.state_for_widget_id(nid).is_active_threat())
         .collect();
     let duration_text = format_duration_uk(&changed_raw, now);
 
     // Strictly forbid turning missing data (NoData) into Clear
     let level = match own_state {
         TerritoryAlertState::Alert | TerritoryAlertState::PartialAlert => AlertLevel::Alert,
+        TerritoryAlertState::Warning => AlertLevel::Warning,
         TerritoryAlertState::Clear if !nearby.is_empty() => AlertLevel::Nearby,
         TerritoryAlertState::Clear => AlertLevel::Clear,
         TerritoryAlertState::NoData => AlertLevel::NoData,
@@ -424,6 +428,31 @@ pub fn fetch_alerts_with_provider(provider: &dyn AlertProvider) -> AlertSnapshot
 pub fn fetch_alerts_for_source(source_key: &str) -> AlertSnapshot {
     let provider = UbillingProvider::from_source_key(source_key);
     fetch_alerts_with_provider(&provider)
+}
+
+static AIU_PROVIDER_CACHE: OnceLock<Mutex<Option<(String, AlertsInUaProvider)>>> = OnceLock::new();
+
+pub fn fetch_alerts_for_config(provider_key: &str, ubilling_source: &str, aiu_token: &str) -> AlertSnapshot {
+    if provider_key == "alerts_in_ua" {
+        let trimmed = aiu_token.trim().to_string();
+        let cache_mutex = AIU_PROVIDER_CACHE.get_or_init(|| Mutex::new(None));
+        let mut guard = match cache_mutex.lock() {
+            Ok(g) => g,
+            Err(_) => return AlertSnapshot::error("Cache lock error".to_string()),
+        };
+        let needs_new = guard
+            .as_ref()
+            .map(|(tok, _)| tok != &trimmed)
+            .unwrap_or(true);
+        if needs_new {
+            *guard = Some((trimmed.clone(), AlertsInUaProvider::new(trimmed)));
+        }
+        let Some((_, ref provider)) = *guard else {
+            return AlertSnapshot::error("Alerts.in.ua provider unavailable".to_string());
+        };
+        return fetch_alerts_with_provider(provider);
+    }
+    fetch_alerts_for_source(ubilling_source)
 }
 
 pub fn fetch_alerts() -> AlertSnapshot {

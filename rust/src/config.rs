@@ -17,6 +17,7 @@ const SHORTCUT_NAME: &str = "Віджет Тривога.lnk";
 const RUN_REG_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const VALID_POPUP_THEMES: &[&str] = &["auto", "transparent", "dark", "light"];
 const VALID_LANGUAGES: &[&str] = &["uk", "en"];
+const VALID_PROVIDERS: &[&str] = &["ubilling", "alerts_in_ua"];
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 
 static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -92,6 +93,9 @@ fn default_language() -> String {
 fn default_ubilling_source() -> String {
     "default".to_string()
 }
+fn default_provider() -> String {
+    "ubilling".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WidgetConfig {
@@ -117,6 +121,10 @@ pub struct WidgetConfig {
     pub language: String,
     #[serde(default = "default_ubilling_source")]
     pub ubilling_source: String,
+    #[serde(default = "default_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub alerts_in_ua_token: String,
 }
 
 impl Default for WidgetConfig {
@@ -133,6 +141,8 @@ impl Default for WidgetConfig {
             collapsed: false,
             language: "uk".to_string(),
             ubilling_source: "default".to_string(),
+            provider: "ubilling".to_string(),
+            alerts_in_ua_token: String::new(),
         }
     }
 }
@@ -168,6 +178,21 @@ impl WidgetConfig {
             crate::ubilling_provider::UbillingSource::from_key_or_default(&self.ubilling_source)
                 .key()
                 .to_string();
+        if !VALID_PROVIDERS.contains(&self.provider.as_str()) {
+            self.provider = "ubilling".to_string();
+        }
+        self.alerts_in_ua_token = self.alerts_in_ua_token.trim().to_string();
+    }
+
+    pub fn effective_alerts_in_ua_token(&self) -> String {
+        let local = self.alerts_in_ua_token.trim();
+        if !local.is_empty() {
+            return local.to_string();
+        }
+        std::env::var("ALERTS_IN_UA_TOKEN")
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     }
 
     pub fn is_en(&self) -> bool {
@@ -189,6 +214,38 @@ impl WidgetConfig {
             }
             Err(e) => log_warn(&format!("Failed to serialize config: {e}")),
         }
+    }
+}
+
+pub fn read_clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return None;
+        }
+        let mut out = None;
+        if let Ok(hmem) = GetClipboardData(CF_UNICODETEXT) {
+            let hglobal = windows::Win32::Foundation::HGLOBAL(hmem.0);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < 512 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let text = String::from_utf16_lossy(slice).trim().to_string();
+                if !text.is_empty() {
+                    out = Some(text);
+                }
+                let _ = GlobalUnlock(hglobal);
+            }
+        }
+        let _ = CloseClipboard();
+        out
     }
 }
 

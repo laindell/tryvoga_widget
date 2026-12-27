@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod alerts_in_ua_provider;
 mod api;
 mod config;
 mod d2d;
@@ -47,10 +48,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use api::{
-    detect_geolocation, evaluate_region_status, fetch_alerts_for_source, AlertLevel, AlertSnapshot,
+    detect_geolocation, evaluate_region_status, fetch_alerts_for_config, AlertLevel, AlertSnapshot,
     GeoResult,
 };
-use config::{is_autostart_enabled, log_info, log_warn, set_autostart, to_wide_null, WidgetConfig};
+use config::{
+    is_autostart_enabled, log_info, log_warn, read_clipboard_text, set_autostart, to_wide_null,
+    WidgetConfig,
+};
 use d2d::D2dContext;
 use map_renderer::{hit_test_multilevel, LodMode, LodThresholds, MapProjection};
 use regions::{region_by_id, sorted_regions_for_ui_lang};
@@ -87,6 +91,9 @@ const MENU_AUTOSTART: usize = 130;
 const MENU_LANG_UK: usize = 135;
 const MENU_LANG_EN: usize = 136;
 const MENU_QUIT: usize = 140;
+const MENU_PROVIDER_AIU: usize = 150;
+const MENU_TOKEN_PASTE: usize = 151;
+const MENU_TOKEN_CLEAR: usize = 152;
 const MENU_REGION_BASE: usize = 1000;
 const MENU_SOURCE_BASE: usize = 2000;
 
@@ -140,9 +147,10 @@ fn trim_working_set() {
 
 fn create_tray_dot_icon(level: AlertLevel) -> HICON {
     let col: [u8; 3] = match level {
-        AlertLevel::Alert => [0x52, 0x5a, 0xff],  // BGR for #ff5a52
-        AlertLevel::Nearby => [0x4e, 0xc1, 0xf2], // BGR for #f2c14e
-        AlertLevel::Clear => [0x88, 0xc2, 0x56],  // BGR for #56c288
+        AlertLevel::Alert => [0x52, 0x5a, 0xff],   // BGR for #ff5a52 (red)
+        AlertLevel::Warning => [0x4e, 0xc1, 0xf2], // BGR for #f2c14e (yellow)
+        AlertLevel::Nearby => [0xff, 0x7c, 0xb7],  // BGR for #b77cff (amethyst-violet)
+        AlertLevel::Clear => [0x88, 0xc2, 0x56],   // BGR for #56c288 (green)
         AlertLevel::NoData | AlertLevel::Error => [0x8b, 0x85, 0x85],
     };
     let mut xor_bits = [0u8; 16 * 16 * 4];
@@ -232,6 +240,7 @@ fn render_pill(app: &mut AppState) {
     let rname = region_by_id(status.region_id).map(|r| r.display_name(en)).unwrap_or("");
     let tip = match status.level {
         AlertLevel::Alert => if en { format!("Alert: {rname}") } else { format!("Тривога: {rname}") },
+        AlertLevel::Warning => if en { format!("Yellow level: {rname}") } else { format!("Жовтий рівень: {rname}") },
         AlertLevel::Nearby => if en { format!("Alert nearby: {rname}") } else { format!("Поруч тривога: {rname}") },
         AlertLevel::Clear => if en { format!("All clear: {rname}") } else { format!("Спокійно: {rname}") },
         AlertLevel::NoData => if en { format!("No data: {rname}") } else { format!("Немає даних: {rname}") },
@@ -283,9 +292,11 @@ fn trigger_fetch(app: &AppState) {
     }
     let tx = app.alert_tx.clone();
     let hwnd_raw = app.pill_hwnd.0 as isize;
+    let provider_key = app.cfg.provider.clone();
     let source_key = app.cfg.ubilling_source.clone();
+    let aiu_token = app.cfg.effective_alerts_in_ua_token();
     thread::spawn(move || {
-        let snap = fetch_alerts_for_source(&source_key);
+        let snap = fetch_alerts_for_config(&provider_key, &source_key, &aiu_token);
         let _ = tx.send(snap);
         FETCH_BUSY.store(false, Ordering::SeqCst);
         unsafe {
@@ -448,10 +459,37 @@ fn apply_action_menu(app: &mut AppState, cmd: usize) {
         }
         MENU_LANG_UK => { app.cfg.language = "uk".into(); app.cfg.save(); render_all(app); }
         MENU_LANG_EN => { app.cfg.language = "en".into(); app.cfg.save(); render_all(app); }
+        MENU_PROVIDER_AIU => {
+            app.cfg.provider = "alerts_in_ua".to_string();
+            app.cfg.save();
+            app.rate_limit_until = None;
+            trigger_fetch(app);
+            render_all(app);
+        }
+        MENU_TOKEN_PASTE => {
+            if let Some(tok) = read_clipboard_text() {
+                app.cfg.alerts_in_ua_token = tok;
+                app.cfg.save();
+                app.rate_limit_until = None;
+                trigger_fetch(app);
+                render_all(app);
+            }
+        }
+        MENU_TOKEN_CLEAR => {
+            app.cfg.alerts_in_ua_token.clear();
+            if app.cfg.provider == "alerts_in_ua" {
+                app.cfg.provider = "ubilling".to_string();
+            }
+            app.cfg.save();
+            app.rate_limit_until = None;
+            trigger_fetch(app);
+            render_all(app);
+        }
         MENU_QUIT => {}
         c if c >= MENU_SOURCE_BASE => {
             let idx = c - MENU_SOURCE_BASE;
             if let Some(&src) = UbillingSource::ALL.get(idx) {
+                app.cfg.provider = "ubilling".to_string();
                 app.cfg.ubilling_source = src.key().to_string();
                 app.cfg.save();
                 app.rate_limit_until = None;
@@ -485,9 +523,11 @@ fn show_context_menu(owner: HWND) {
             a.layout.is_vertical,
             a.cfg.is_en(),
             a.cfg.ubilling_source.clone(),
+            a.cfg.provider.clone(),
+            a.cfg.effective_alerts_in_ua_token(),
         )
     });
-    let Some((collapsed, theme, autostart, is_v, en, cur_source)) = info else { return };
+    let Some((collapsed, theme, autostart, is_v, en, cur_source, cur_provider, cur_tok)) = info else { return };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let add_item = |m, id, label: &str, checked: bool| {
@@ -514,10 +554,28 @@ fn show_context_menu(owner: HWND) {
 
         if let Ok(src_sub) = CreatePopupMenu() {
             let active_src = UbillingSource::from_key_or_default(&cur_source);
+            let is_ub = cur_provider != "alerts_in_ua";
             for (idx, &src) in UbillingSource::ALL.iter().enumerate() {
-                add_item(src_sub, MENU_SOURCE_BASE + idx, src.menu_label(en), src == active_src);
+                add_item(src_sub, MENU_SOURCE_BASE + idx, src.menu_label(en), is_ub && src == active_src);
             }
-            let w = to_wide_null(if en { "Source (Ubilling)" } else { "Джерело (Ubilling)" });
+            let _ = AppendMenuW(src_sub, MF_SEPARATOR, 0, PCWSTR::null());
+            add_item(src_sub, MENU_PROVIDER_AIU, "Alerts.in.ua (API v2)", !is_ub);
+            let paste_lbl = if cur_tok.is_empty() {
+                if en { "Paste Alerts.in.ua token from clipboard" } else { "Вставити токен Alerts.in.ua з буфера" }.to_string()
+            } else {
+                let m = alerts_in_ua_provider::mask_token(&cur_tok);
+                if en { format!("Update Alerts.in.ua token ({m})") } else { format!("Оновити токен Alerts.in.ua ({m})") }
+            };
+            add_item(src_sub, MENU_TOKEN_PASTE, &paste_lbl, false);
+            if !cur_tok.is_empty() {
+                add_item(
+                    src_sub,
+                    MENU_TOKEN_CLEAR,
+                    if en { "Clear Alerts.in.ua token" } else { "Очистити токен Alerts.in.ua" },
+                    false,
+                );
+            }
+            let w = to_wide_null(if en { "Source / Provider" } else { "Джерело / Провайдер" });
             let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_POPUP, src_sub.0 as usize, PCWSTR(w.as_ptr()));
         }
         if let Ok(win_sub) = CreatePopupMenu() {
@@ -572,23 +630,48 @@ fn show_context_menu(owner: HWND) {
 fn show_source_dropdown(popup_hwnd: HWND, anchor_x_phys: i32, anchor_y_phys: i32) {
     let info = with_app(|a| {
         a.menu_open = true;
-        (a.cfg.ubilling_source.clone(), a.cfg.is_en())
+        (
+            a.cfg.ubilling_source.clone(),
+            a.cfg.provider.clone(),
+            a.cfg.effective_alerts_in_ua_token(),
+            a.cfg.is_en(),
+        )
     });
-    let Some((cur_src, en)) = info else { return };
+    let Some((cur_src, cur_provider, cur_tok, en)) = info else { return };
     let active = UbillingSource::from_key_or_default(&cur_src);
+    let is_ub = cur_provider != "alerts_in_ua";
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
+        let add_item = |id, label: &str, checked: bool| {
+            let w = to_wide_null(label);
+            let flags = MF_STRING | if checked { MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
+        };
         for (idx, &src) in UbillingSource::ALL.iter().enumerate() {
-            let w = to_wide_null(src.menu_label(en));
-            let flags = MF_STRING | if src == active { MF_CHECKED } else { MF_STRING };
-            let _ = AppendMenuW(menu, flags, MENU_SOURCE_BASE + idx, PCWSTR(w.as_ptr()));
+            add_item(MENU_SOURCE_BASE + idx, src.menu_label(en), is_ub && src == active);
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        add_item(MENU_PROVIDER_AIU, "Alerts.in.ua (API v2)", !is_ub);
+        let paste_lbl = if cur_tok.is_empty() {
+            if en { "Paste Alerts.in.ua token from clipboard" } else { "Вставити токен Alerts.in.ua з буфера" }.to_string()
+        } else {
+            let m = alerts_in_ua_provider::mask_token(&cur_tok);
+            if en { format!("Update Alerts.in.ua token ({m})") } else { format!("Оновити токен Alerts.in.ua ({m})") }
+        };
+        add_item(MENU_TOKEN_PASTE, &paste_lbl, false);
+        if !cur_tok.is_empty() {
+            add_item(
+                MENU_TOKEN_CLEAR,
+                if en { "Clear Alerts.in.ua token" } else { "Очистити токен Alerts.in.ua" },
+                false,
+            );
         }
         let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_LEFTALIGN).0, anchor_x_phys, anchor_y_phys, popup_hwnd, None);
         let _ = DestroyMenu(menu);
         with_app(|a| {
             a.menu_open = false;
         });
-        if cmd.0 >= MENU_SOURCE_BASE as i32 {
+        if cmd.0 > 0 {
             apply_action_menu_outside(cmd.0 as usize);
         }
         if let Some(ph) = with_app(|a| if a.popup.visible { Some(a.popup_hwnd) } else { None }).flatten() {

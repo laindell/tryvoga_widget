@@ -76,6 +76,7 @@ pub fn generate_wash_bgra(level: AlertLevel, width: u32, height: u32, is_light: 
 
             let (mut r_col, mut g_col, mut b_col, mut a_f) = match level {
                 AlertLevel::Nearby => {
+                    // Amethyst-violet wash for "alert in neighboring region" (distinct from yellow threat level)
                     let edge_n = fbm(u * 5.2, v * 5.2, 11, 3) - 0.5;
                     let tip_n = fbm(s * 4.5, t * 14.0, 23, 3) - 0.5;
                     let bloom = fbm(u * 8.2 + 1.3, v * 8.2 - 0.7, 29, 3);
@@ -87,13 +88,35 @@ pub fn generate_wash_bgra(level: AlertLevel, width: u32, height: u32, is_light: 
                     let grad = 1.0 - 0.42 * smoothstep(0.05, 0.82, s);
                     let mask = ul * lr * end * grad;
                     let tex = 0.66 + 0.38 * bloom + 0.18 * (micro - 0.5);
+                    let peak = if is_light { 96.0 } else { 138.0 };
+                    let a = (mask * tex * peak).clamp(0.0, 255.0);
+                    if is_light {
+                        (124.0, 58.0, 237.0, a)
+                    } else {
+                        let sc = s.min(1.0);
+                        (154.0 + 28.0 * (1.0 - sc), 92.0 + 26.0 * (1.0 - sc), 232.0 + 20.0 * bloom * (1.0 - 0.25 * sc), a)
+                    }
+                }
+                AlertLevel::Warning => {
+                    // Warm yellow wash reserved strictly for Alerts.in.ua yellow threat level
+                    let edge_n = fbm(u * 5.2, v * 5.2, 13, 3) - 0.5;
+                    let tip_n = fbm(s * 4.5, t * 14.0, 25, 3) - 0.5;
+                    let bloom = fbm(u * 8.2 + 1.3, v * 8.2 - 0.7, 31, 3);
+                    let micro = value_noise(u * 19.0, v * 19.0, 59);
+                    let ul = smoothstep(-0.44, -0.31, t + edge_n * 0.10);
+                    let lr_limit = 0.37 - 0.16 * smoothstep(0.50, 0.86, s);
+                    let lr = smoothstep(lr_limit + 0.09, lr_limit - 0.06, t + edge_n * 0.10);
+                    let end = smoothstep(0.86, 0.64, s + tip_n * 0.16);
+                    let grad = 1.0 - 0.42 * smoothstep(0.05, 0.82, s);
+                    let mask = ul * lr * end * grad;
+                    let tex = 0.66 + 0.38 * bloom + 0.18 * (micro - 0.5);
                     let peak = if is_light { 104.0 } else { 142.0 };
                     let a = (mask * tex * peak).clamp(0.0, 255.0);
                     if is_light {
-                        (232.0, 174.0, 24.0, a)
+                        (222.0, 162.0, 20.0, a)
                     } else {
                         let sc = s.min(1.0);
-                        (238.0 + 14.0 * (1.0 - sc), 178.0 + 30.0 * (1.0 - sc), 34.0 + 28.0 * bloom * (1.0 - 0.35 * sc), a)
+                        (238.0 + 14.0 * (1.0 - sc), 182.0 + 26.0 * (1.0 - sc), 36.0 + 24.0 * bloom * (1.0 - 0.35 * sc), a)
                     }
                 }
                 AlertLevel::Alert => {
@@ -142,6 +165,16 @@ pub fn generate_wash_bgra(level: AlertLevel, width: u32, height: u32, is_light: 
                     AlertLevel::Nearby => {
                         let p = value_noise(x as f32 * 0.35, y as f32 * 0.35, 17);
                         let fine = hash2(x as i32, y as i32, 101);
+                        let g = p * 0.65 + fine * 0.35;
+                        if g >= 0.5 {
+                            (228.0, 200.0, 255.0, (g - 0.5) * 0.16)
+                        } else {
+                            (44.0, 20.0, 74.0, (0.5 - g) * 0.16)
+                        }
+                    }
+                    AlertLevel::Warning => {
+                        let p = value_noise(x as f32 * 0.35, y as f32 * 0.35, 19);
+                        let fine = hash2(x as i32, y as i32, 107);
                         let g = p * 0.65 + fine * 0.35;
                         if g >= 0.5 {
                             (255.0, 240.0, 175.0, (g - 0.5) * 0.16)

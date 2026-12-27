@@ -55,6 +55,9 @@ impl PillRenderer {
                 if is_light { Rgba::hex(0xc42b1c, 1.0) } else { Rgba::hex(0xff5a52, 1.0) }
             }
             AlertLevel::Nearby => {
+                if is_light { Rgba::hex(0x7c3aed, 1.0) } else { Rgba::hex(0xb77cff, 1.0) }
+            }
+            AlertLevel::Warning => {
                 if is_light { Rgba::hex(0x8a5a00, 1.0) } else { Rgba::hex(0xf2c14e, 1.0) }
             }
             AlertLevel::Clear => {
@@ -92,6 +95,9 @@ impl PillRenderer {
                 if is_light { Rgba::hex(0xc42b1c, 1.0) } else { Rgba::hex(0xff7b72, 1.0) }
             }
             AlertLevel::Nearby => {
+                if is_light { Rgba::hex(0x7c3aed, 1.0) } else { Rgba::hex(0xc49bff, 1.0) }
+            }
+            AlertLevel::Warning => {
                 if is_light { Rgba::hex(0x8a5a00, 1.0) } else { Rgba::hex(0xf5c451, 1.0) }
             }
             _ => {
@@ -124,11 +130,12 @@ impl PillRenderer {
                     }
                 }
                 AlertLevel::Nearby => if en { "Nearby" } else { "Поруч" }.to_string(),
+                AlertLevel::Warning => if en { "Yellow" } else { "Жовтий" }.to_string(),
                 AlertLevel::Clear => if en { "Clear" } else { "Тихо" }.to_string(),
                 AlertLevel::NoData => if en { "N/A" } else { "Н/Д" }.to_string(),
                 AlertLevel::Error => "...".to_string(),
             };
-            let sw = if matches!(status.level, AlertLevel::Alert | AlertLevel::Nearby) { DWRITE_FONT_WEIGHT_MEDIUM } else { DWRITE_FONT_WEIGHT_NORMAL };
+            let sw = if matches!(status.level, AlertLevel::Alert | AlertLevel::Warning | AlertLevel::Nearby) { DWRITE_FONT_WEIGHT_MEDIUM } else { DWRITE_FONT_WEIGHT_NORMAL };
             let sf = d2d.make_text_format("Segoe UI", 9.5, sw, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             d2d.draw_text(&st_txt, &sf, rectf(r.left + 2.0, ty + 14.0, (r.right - r.left) - 4.0, 13.0), fg_sub);
 
@@ -172,6 +179,11 @@ impl PillRenderer {
                 } else {
                     if en { "Neighbor region" } else { "Сусідній регіон" }.to_string()
                 };
+                (top, sub)
+            }
+            AlertLevel::Warning => {
+                let top = if en { format!("{region_short} · yellow") } else { format!("{region_short} · жовтий") };
+                let sub = if en { "Yellow alert" } else { "Жовтий рівень" }.to_string();
                 (top, sub)
             }
             AlertLevel::Clear => {

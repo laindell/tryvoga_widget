@@ -64,6 +64,14 @@ impl Default for FetchOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderError {
+    Unauthorized {
+        status_code: u16,
+        message: String,
+    },
+    Forbidden {
+        status_code: u16,
+        message: String,
+    },
     Timeout {
         timeout_ms: u32,
         stage: String,
@@ -96,6 +104,10 @@ impl ProviderError {
         matches!(self, Self::Timeout { .. })
     }
 
+    pub fn is_auth_error(&self) -> bool {
+        matches!(self, Self::Unauthorized { .. } | Self::Forbidden { .. })
+    }
+
     pub fn retry_after_sec(&self) -> Option<u64> {
         match self {
             Self::RateLimited { retry_after_sec, .. } => *retry_after_sec,
@@ -105,6 +117,20 @@ impl ProviderError {
 
     pub fn user_message(&self, en: bool) -> String {
         match self {
+            Self::Unauthorized { status_code, .. } => {
+                if en {
+                    format!("Unauthorized (HTTP {status_code}): check API token")
+                } else {
+                    format!("Немає авторизації (HTTP {status_code}): перевірте API-токен")
+                }
+            }
+            Self::Forbidden { status_code, .. } => {
+                if en {
+                    format!("Access denied (HTTP {status_code}): check token permissions")
+                } else {
+                    format!("Доступ заборонено (HTTP {status_code}): перевірте права токена")
+                }
+            }
             Self::Timeout { timeout_ms, .. } => {
                 if en {
                     format!("Request timed out ({} ms)", timeout_ms)
@@ -167,6 +193,7 @@ pub fn parse_retry_after_header(raw: &str) -> Option<u64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TerritoryAlertState {
     Alert,
+    Warning,
     PartialAlert,
     Clear,
     NoData,
@@ -176,14 +203,23 @@ impl TerritoryAlertState {
     pub fn to_map_status(self) -> TerritoryStatus {
         match self {
             Self::Alert => TerritoryStatus::Alert,
+            Self::Warning => TerritoryStatus::Warning,
             Self::PartialAlert => TerritoryStatus::PartialAlert,
             Self::Clear => TerritoryStatus::Clear,
             Self::NoData => TerritoryStatus::NoData,
         }
     }
 
+    pub fn is_warning(self) -> bool {
+        matches!(self, Self::Warning)
+    }
+
     pub fn is_alert(self) -> bool {
         matches!(self, Self::Alert | Self::PartialAlert)
+    }
+
+    pub fn is_active_threat(self) -> bool {
+        matches!(self, Self::Alert | Self::PartialAlert | Self::Warning)
     }
 }
 
@@ -264,7 +300,7 @@ impl ProviderResponse {
         let sel_has_nb_alert = sel_state == TerritoryAlertState::Clear
             && neighbors_of(selected_widget_region_id)
                 .iter()
-                .any(|n| self.state_for_widget_id(n).is_alert());
+                .any(|n| self.state_for_widget_id(n).is_active_threat());
 
         let mut out = HashMap::with_capacity(self.records.len().max(REGIONS.len()));
         for (id, rec) in &self.records {
@@ -388,7 +424,8 @@ fn parse_unified_state(val: &Value) -> Result<TerritoryAlertState, ProviderError
         Value::Bool(true) => Ok(TerritoryAlertState::Alert),
         Value::Bool(false) => Ok(TerritoryAlertState::Clear),
         Value::String(s) => match s.trim().to_lowercase().as_str() {
-            "alert" | "active" => Ok(TerritoryAlertState::Alert),
+            "alert" | "active" | "red" => Ok(TerritoryAlertState::Alert),
+            "warning" | "yellow" => Ok(TerritoryAlertState::Warning),
             "partial_alert" | "partial" => Ok(TerritoryAlertState::PartialAlert),
             "clear" | "calm" | "none" => Ok(TerritoryAlertState::Clear),
             "no_data" | "nodata" | "unknown" => Ok(TerritoryAlertState::NoData),

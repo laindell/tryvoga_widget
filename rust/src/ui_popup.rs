@@ -542,6 +542,15 @@ impl PopupState {
                     if light { Rgba::hex(0xc42b1c, 1.0) } else { Rgba::hex(0xff7b72, 1.0) },
                 )
             }
+            AlertLevel::Warning => (
+                if en { "Yellow Alert Level" } else { "Жовтий рівень загрози" },
+                if en {
+                    format!("{reg_name}  ·  heightened threat level")
+                } else {
+                    format!("{reg_name}  ·  підвищений рівень загрози")
+                },
+                if light { Rgba::hex(0x8a5a00, 1.0) } else { Rgba::hex(0xf2c14e, 1.0) },
+            ),
             AlertLevel::Nearby => {
                 let nb_list: Vec<&str> = status
                     .nearby_regions
@@ -567,7 +576,7 @@ impl PopupState {
                 (
                     if en { "Alert Nearby" } else { "Тривога поруч" },
                     format!("{reg_name}  ·  {prefix}: {joined}"),
-                    if light { Rgba::hex(0x8a5a00, 1.0) } else { Rgba::hex(0xf2c14e, 1.0) },
+                    if light { Rgba::hex(0x7c3aed, 1.0) } else { Rgba::hex(0xc49bff, 1.0) },
                 )
             }
             AlertLevel::Clear => (
@@ -626,7 +635,12 @@ impl PopupState {
             d2d.draw_text(&upd_txt, &tf_upd, rectf(468.0, 32.0, 166.0, 14.0), upd_col);
         }
         let chosen_src = UbillingSource::from_key_or_default(&cfg.ubilling_source);
-        d2d.draw_text(chosen_src.display_label(), &tf_src, rectf(468.0, 47.0, 166.0, 13.0), upd_col);
+        let src_hdr_lbl = if cfg.provider == "alerts_in_ua" {
+            "Alerts.in.ua · v2"
+        } else {
+            chosen_src.display_label()
+        };
+        d2d.draw_text(src_hdr_lbl, &tf_src, rectf(468.0, 47.0, 166.0, 13.0), upd_col);
         if self.hover_hit == PopupHit::Close {
             d2d.fill_rr(lay.close_btn, 6.0, if light { Rgba::u8(0, 0, 0, 22) } else { Rgba::u8(255, 255, 255, 30) });
         }
@@ -709,17 +723,19 @@ impl PopupState {
         let mut lx = 18.0;
         let legend_items = if en {
             [
-                (0xd9443b, "Alert", 44.0),
-                (0xf2c14e, "Nearby", 52.0),
-                (0x56c288, "Your region (clear)", 114.0),
-                (0x52525b, "Clear", 42.0),
+                (0xd9443b, "Alert", 40.0),
+                (0xf2c14e, "Yellow", 44.0),
+                (0xb77cff, "Nearby", 48.0),
+                (0x56c288, "Your region", 74.0),
+                (0x52525b, "Clear", 38.0),
             ]
         } else {
             [
-                (0xd9443b, "Тривога", 58.0),
-                (0xf2c14e, "Поруч", 48.0),
-                (0x56c288, "Ваш регіон (тихо)", 108.0),
-                (0x52525b, "Тихо", 42.0),
+                (0xd9443b, "Тривога", 52.0),
+                (0xf2c14e, "Жовтий", 48.0),
+                (0xb77cff, "Поруч", 44.0),
+                (0x56c288, "Ваш регіон", 68.0),
+                (0x52525b, "Тихо", 36.0),
             ]
         };
         for (dot_hex, txt, tw) in legend_items {
@@ -786,7 +802,11 @@ impl PopupState {
             // Ubilling source variant dropdown button
             d2d.fill_rr(lay.source_combo, 8.0, if self.hover_hit == PopupHit::SourceCombo { surf.ctrl_hover } else { surf.ctrl_bg });
             d2d.stroke_rr(lay.source_combo, 8.0, surf.ctrl_border, 1.0);
-            let src_btn_txt = format!("source: {}", chosen_src.key());
+            let src_btn_txt = if cfg.provider == "alerts_in_ua" {
+                "Alerts.in.ua v2".to_string()
+            } else {
+                format!("source: {}", chosen_src.key())
+            };
             d2d.draw_text(&src_btn_txt, &tf_seg, rectf(lay.source_combo.left + 6.0, lay.source_combo.top, (lay.source_combo.right - lay.source_combo.left) - 24.0, 30.0), title_col);
             d2d.draw_chevron_down(lay.source_combo.right - 14.0, lay.source_combo.top + 15.0, 11.0, ico_col, 1.5);
 
@@ -940,7 +960,7 @@ impl PopupState {
                     if let Some(rid) = wid_opt {
                         let line_st = if let Some(pr) = provider_resp {
                             match pr.state_for_widget_id(rid) {
-                                TerritoryAlertState::Alert | TerritoryAlertState::PartialAlert => {
+                                TerritoryAlertState::Alert => {
                                     let dur = changed_at
                                         .get(rid)
                                         .map(|s| format_duration_lang(s, None, en))
@@ -953,11 +973,17 @@ impl PopupState {
                                         format!("Триває тривога · {dur}")
                                     }
                                 }
+                                TerritoryAlertState::PartialAlert => {
+                                    if en { "Partial alert" } else { "Часткова тривога" }.to_string()
+                                }
+                                TerritoryAlertState::Warning => {
+                                    if en { "Yellow alert level" } else { "Жовтий рівень загрози" }.to_string()
+                                }
                                 TerritoryAlertState::Clear if rid == status.region_id => {
                                     let nb_a: Vec<&str> = neighbors_of(rid)
                                         .iter()
                                         .copied()
-                                        .filter(|n| pr.state_for_widget_id(n).is_alert())
+                                        .filter(|n| pr.state_for_widget_id(n).is_active_threat())
                                         .map(|n| region_by_id(n).map(|i| i.display_short(en)).unwrap_or(n))
                                         .collect();
                                     if nb_a.is_empty() {
