@@ -49,7 +49,7 @@ use api::{
 };
 use config::{is_autostart_enabled, log_info, log_warn, set_autostart, to_wide_null, WidgetConfig};
 use d2d::D2dContext;
-use map_renderer::hit_test_region;
+use map_renderer::{hit_test_multilevel, LodMode, LodThresholds, MapProjection};
 use regions::{region_by_id, sorted_regions_for_ui_lang};
 use taskbar::{
     apply_no_activate_style, compute_popup_geometry, compute_taskbar_layout, enable_per_monitor_dpi,
@@ -447,6 +447,7 @@ fn apply_action_menu(app: &mut AppState, cmd: usize) {
                 app.cfg.auto_geo = false;
                 app.cfg.save();
                 app.geo_note.clear();
+                app.popup.map_interaction.select_oblast_by_widget_id(&app.popup.map_data, r.id);
                 render_all(app);
             }
         }
@@ -595,6 +596,7 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         a.cfg.detected_city = res.city.clone();
                         a.cfg.save();
                         a.geo_note.clear();
+                        a.popup.map_interaction.select_oblast_by_widget_id(&a.popup.map_data, rid);
                     } else if let Some(err) = res.error {
                         a.geo_note = err;
                     }
@@ -840,12 +842,15 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                 let map_changed = if new_hit == PopupHit::Map {
                     a.popup.update_hover_map(x, y)
                 } else {
-                    let had = a.popup.hover_region.is_some() || a.popup.hover_neighbor.is_some();
+                    let had = a.popup.hover_region.is_some()
+                        || a.popup.hover_neighbor.is_some()
+                        || a.popup.map_interaction.clear_hover();
                     a.popup.hover_region = None;
                     a.popup.hover_neighbor = None;
                     had
                 };
-                let want_hand = (new_hit != PopupHit::None && new_hit != PopupHit::Map) || a.popup.hover_region.is_some();
+                let want_hand = (new_hit != PopupHit::None && new_hit != PopupHit::Map)
+                    || a.popup.map_interaction.hovered_id.is_some();
                 if let Ok(cur) = LoadCursorW(None, if want_hand { IDC_HAND } else { IDC_ARROW }) {
                     let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(cur);
                 }
@@ -943,13 +948,43 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     if !was_drag {
                         let (x, y) = mouse_xy(lparam, a.layout.dpr);
                         let lay = PopupLayout::compute(a.popup.drawer_open, a.popup.show_zoom_reset());
-                        let inner = rectf(lay.map_rect.left + 1.0, lay.map_rect.top + 1.0, (lay.map_rect.right - lay.map_rect.left) - 2.0, (lay.map_rect.bottom - lay.map_rect.top) - 2.0);
-                        if let Some(rid) = hit_test_region(x, y, inner, 2.0, true, a.popup.zoom, a.popup.pan_x, a.popup.pan_y) {
-                            a.cfg.region_id = rid.to_string();
-                            a.cfg.auto_geo = false;
-                            a.cfg.save();
-                            a.geo_note.clear();
-                            render_all(a);
+                        let inner = rectf(
+                            lay.map_rect.left + 1.0,
+                            lay.map_rect.top + 1.0,
+                            (lay.map_rect.right - lay.map_rect.left) - 2.0,
+                            (lay.map_rect.bottom - lay.map_rect.top) - 2.0,
+                        );
+                        a.popup.ensure_map_levels_loaded();
+                        let proj = MapProjection::from_bounds(
+                            a.popup.map_data.bounds,
+                            inner,
+                            2.0,
+                            true,
+                            a.popup.zoom,
+                            a.popup.pan_x,
+                            a.popup.pan_y,
+                        );
+                        let active_level = a.popup.map_data.active_level_for_zoom(
+                            a.popup.zoom,
+                            LodThresholds::default(),
+                            LodMode::Auto,
+                        );
+                        if let Some(hit) = hit_test_multilevel(&a.popup.map_data, x, y, &proj, active_level) {
+                            a.popup.map_interaction.select_territory(&a.popup.map_data, &hit.id);
+                            let wid_opt = hit
+                                .widget_id
+                                .as_deref()
+                                .or_else(|| a.popup.map_data.widget_id_for_territory(&hit.id))
+                                .and_then(|w| region_by_id(w).map(|r| r.id));
+                            if let Some(rid) = wid_opt {
+                                a.cfg.region_id = rid.to_string();
+                                a.cfg.auto_geo = false;
+                                a.cfg.save();
+                                a.geo_note.clear();
+                                render_all(a);
+                            } else {
+                                render_popup(a);
+                            }
                         }
                     } else {
                         render_popup(a);

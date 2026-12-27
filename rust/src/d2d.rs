@@ -2,8 +2,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
-    D2D_POINT_2F, D2D_RECT_F,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
+    D2D1_FILL_MODE_ALTERNATE, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
@@ -205,6 +205,38 @@ impl D2dContext {
         }
     }
 
+    pub fn build_polygon_with_holes(
+        &self,
+        exterior: &[(f32, f32)],
+        holes: &[Vec<(f32, f32)>],
+    ) -> Option<ID2D1PathGeometry> {
+        if exterior.len() < 3 {
+            return None;
+        }
+        unsafe {
+            let geom = self.factory.CreatePathGeometry().ok()?;
+            let sink = geom.Open().ok()?;
+            sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+            sink.BeginFigure(pt(exterior[0].0, exterior[0].1), D2D1_FIGURE_BEGIN_FILLED);
+            for p in &exterior[1..] {
+                sink.AddLine(pt(p.0, p.1));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            for hole in holes {
+                if hole.len() < 3 {
+                    continue;
+                }
+                sink.BeginFigure(pt(hole[0].0, hole[0].1), D2D1_FIGURE_BEGIN_FILLED);
+                for p in &hole[1..] {
+                    sink.AddLine(pt(p.0, p.1));
+                }
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+            sink.Close().ok()?;
+            Some(geom)
+        }
+    }
+
     // Crisp vector icon primitives (always native physical pixels via Direct2D!)
     pub fn draw_crosshair(&self, cx: f32, cy: f32, s: f32, col: Rgba, sw: f32) {
         let b = self.brush(col);
@@ -330,6 +362,7 @@ pub struct LayeredSurface {
     hdc: HDC,
     hbmp: HBITMAP,
     old_obj: HGDIOBJ,
+    bits_ptr: *mut u8,
     pub phys_w: i32,
     pub phys_h: i32,
 }
@@ -340,6 +373,7 @@ impl LayeredSurface {
             hdc: HDC::default(),
             hbmp: HBITMAP::default(),
             old_obj: HGDIOBJ::default(),
+            bits_ptr: std::ptr::null_mut(),
             phys_w: 0,
             phys_h: 0,
         }
@@ -378,10 +412,23 @@ impl LayeredSurface {
             self.hdc = hdc;
             self.hbmp = hbmp;
             self.old_obj = old;
+            self.bits_ptr = bits as *mut u8;
             self.phys_w = w;
             self.phys_h = h;
             true
         }
+    }
+
+    pub fn copy_bgra_pixels(&self) -> Option<Vec<u8>> {
+        if self.bits_ptr.is_null() || self.phys_w <= 0 || self.phys_h <= 0 {
+            return None;
+        }
+        let len = (self.phys_w as usize).checked_mul(self.phys_h as usize)?.checked_mul(4)?;
+        let mut out = vec![0u8; len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.bits_ptr, out.as_mut_ptr(), len);
+        }
+        Some(out)
     }
 
     pub fn release(&mut self) {
@@ -398,6 +445,7 @@ impl LayeredSurface {
                 let _ = DeleteDC(self.hdc);
                 self.hdc = HDC::default();
             }
+            self.bits_ptr = std::ptr::null_mut();
             self.phys_w = 0;
             self.phys_h = 0;
         }

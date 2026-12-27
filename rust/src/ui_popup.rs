@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
@@ -16,7 +17,11 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use crate::api::{format_duration_lang, AlertLevel, RegionStatus, SimpleDateTime};
 use crate::config::WidgetConfig;
 use crate::d2d::{pt, rectf, D2dContext, LayeredSurface};
-use crate::map_renderer::{draw_ukraine_map, hit_test_neighbor, hit_test_region, MAX_MAP_ZOOM, MIN_MAP_ZOOM};
+use crate::map_renderer::{
+    build_status_map_from_oblast_alerts, draw_multilevel_map, hit_test_multilevel,
+    hit_test_neighbor, AdminLevel, LodMode, LodThresholds, MapInteractionState, MapProjection,
+    MapRenderOptions, MultiLevelMapData, DEFAULT_SIMPLIFY_TOLERANCES, MAX_MAP_ZOOM, MIN_MAP_ZOOM,
+};
 use crate::regions::{country_display, neighbors_of, region_by_id};
 use crate::taskbar::LogRect;
 use crate::theme_sync::{resolve_popup_surface, PopupSurface, Rgba, TaskbarAppearance};
@@ -249,6 +254,11 @@ pub struct PopupState {
     pub drag_moved: bool,
     pub drag_start: (f32, f32),
     pub drag_last: (f32, f32),
+    pub map_data: MultiLevelMapData,
+    pub map_interaction: MapInteractionState,
+    pub active_lod: AdminLevel,
+    geodata_dir: Option<PathBuf>,
+    geodata_searched: bool,
     pub surface: LayeredSurface,
     wash_key: Option<(AlertLevel, u32, u32, bool)>,
     wash_bgra: Option<Vec<u8>>,
@@ -271,10 +281,42 @@ impl PopupState {
             drag_moved: false,
             drag_start: (0.0, 0.0),
             drag_last: (0.0, 0.0),
+            map_data: MultiLevelMapData::new(),
+            map_interaction: MapInteractionState::default(),
+            active_lod: AdminLevel::Oblast,
+            geodata_dir: None,
+            geodata_searched: false,
             surface: LayeredSurface::new(),
             wash_key: None,
             wash_bgra: None,
             wash_grid: (0, 0),
+        }
+    }
+
+    pub fn ensure_map_levels_loaded(&mut self) {
+        if !self.geodata_searched {
+            self.geodata_dir = MultiLevelMapData::discover_geodata_dir();
+            self.geodata_searched = true;
+        }
+        let (_t1, t2, t3) = DEFAULT_SIMPLIFY_TOLERANCES;
+        if !self.map_data.is_level_loaded(AdminLevel::Oblast) {
+            self.map_data = MultiLevelMapData::from_embedded_oblasts();
+        }
+        if self.zoom >= 1.5 && !self.map_data.is_level_loaded(AdminLevel::District) {
+            if let Some(ref dir) = self.geodata_dir {
+                let p = dir.join("districts.geojson");
+                if p.is_file() {
+                    let _ = self.map_data.load_level_from_file(AdminLevel::District, &p, Some(t2));
+                }
+            }
+        }
+        if self.zoom >= 3.5 && !self.map_data.is_level_loaded(AdminLevel::Hromada) {
+            if let Some(ref dir) = self.geodata_dir {
+                let p = dir.join("hromadas.geojson");
+                if p.is_file() {
+                    let _ = self.map_data.load_level_from_file(AdminLevel::Hromada, &p, Some(t3));
+                }
+            }
         }
     }
 
@@ -285,6 +327,7 @@ impl PopupState {
         self.hover_hit = PopupHit::None;
         self.hover_region = None;
         self.hover_neighbor = None;
+        self.map_interaction.clear_hover();
         self.drag_active = false;
         self.drag_moved = false;
     }
@@ -297,8 +340,8 @@ impl PopupState {
         let lay = PopupLayout::compute(self.drawer_open, self.show_zoom_reset());
         let mw = (lay.map_rect.right - lay.map_rect.left) as f64;
         let mh = (lay.map_rect.bottom - lay.map_rect.top) as f64;
-        let lx = mw * (0.28 + 0.42 * (self.zoom - MIN_MAP_ZOOM).max(0.0));
-        let ly = mh * (0.28 + 0.42 * (self.zoom - MIN_MAP_ZOOM).max(0.0));
+        let lx = mw * (0.30 + 0.52 * (self.zoom - MIN_MAP_ZOOM).max(0.0));
+        let ly = mh * (0.30 + 0.52 * (self.zoom - MIN_MAP_ZOOM).max(0.0));
         self.pan_x = self.pan_x.clamp(-lx, lx);
         self.pan_y = self.pan_y.clamp(-ly, ly);
     }
@@ -326,16 +369,41 @@ impl PopupState {
     }
 
     pub fn update_hover_map(&mut self, x: f32, y: f32) -> bool {
+        self.ensure_map_levels_loaded();
         let lay = PopupLayout::compute(self.drawer_open, self.show_zoom_reset());
         let mrect = lay.map_rect;
-        let inner = rectf(mrect.left + 1.0, mrect.top + 1.0, (mrect.right - mrect.left) - 2.0, (mrect.bottom - mrect.top) - 2.0);
-        let new_r = hit_test_region(x, y, inner, 2.0, true, self.zoom, self.pan_x, self.pan_y);
-        let new_n = if new_r.is_none() {
+        let inner = rectf(
+            mrect.left + 1.0,
+            mrect.top + 1.0,
+            (mrect.right - mrect.left) - 2.0,
+            (mrect.bottom - mrect.top) - 2.0,
+        );
+        let proj = MapProjection::from_bounds(self.map_data.bounds, inner, 2.0, true, self.zoom, self.pan_x, self.pan_y);
+        let active_level = self.map_data.active_level_for_zoom(self.zoom, LodThresholds::default(), LodMode::Auto);
+        let hit = hit_test_multilevel(&self.map_data, x, y, &proj, active_level);
+
+        let (new_id, new_level, new_r) = match hit {
+            Some(ref h) => {
+                let wid = h
+                    .widget_id
+                    .as_deref()
+                    .or_else(|| self.map_data.widget_id_for_territory(&h.id))
+                    .and_then(|w| region_by_id(w).map(|r| r.id));
+                (Some(h.id.clone()), Some(h.level), wid)
+            }
+            None => (None, None, None),
+        };
+        let new_n = if new_id.is_none() {
             hit_test_neighbor(x, y, inner, 2.0, self.zoom, self.pan_x, self.pan_y).map(|nb| nb.id.clone())
         } else {
             None
         };
-        let changed = new_r != self.hover_region || new_n != self.hover_neighbor;
+        let changed = new_id != self.map_interaction.hovered_id
+            || new_level != self.map_interaction.hovered_level
+            || new_n != self.map_interaction.hovered_neighbor_id;
+        self.map_interaction.hovered_id = new_id;
+        self.map_interaction.hovered_level = new_level;
+        self.map_interaction.hovered_neighbor_id = new_n.clone();
         self.hover_region = new_r;
         self.hover_neighbor = new_n;
         self.hover_pos = (x, y);
@@ -510,26 +578,41 @@ impl PopupState {
         }
         d2d.draw_close((lay.close_btn.left + lay.close_btn.right) / 2.0, (lay.close_btn.top + lay.close_btn.bottom) / 2.0, 13.0, ico_col, 1.5);
 
-        // Map container & vector map
+        // Map container & multi-level vector map
+        self.ensure_map_levels_loaded();
+        let target_oid = self.map_data.oblast_id_for_widget_id(status.region_id).map(|s| s.to_string());
+        if target_oid.is_some() && self.map_interaction.selected_oblast_id != target_oid {
+            self.map_interaction.select_oblast_by_widget_id(&self.map_data, status.region_id);
+        }
+        let statuses = build_status_map_from_oblast_alerts(&self.map_data, alerts, status.region_id);
+
         d2d.fill_rr(lay.map_rect, 8.0, surf.map_bg);
-        let inner_map = rectf(lay.map_rect.left + 1.0, lay.map_rect.top + 1.0, (lay.map_rect.right - lay.map_rect.left) - 2.0, (lay.map_rect.bottom - lay.map_rect.top) - 2.0);
-        draw_ukraine_map(
+        let inner_map = rectf(
+            lay.map_rect.left + 1.0,
+            lay.map_rect.top + 1.0,
+            (lay.map_rect.right - lay.map_rect.left) - 2.0,
+            (lay.map_rect.bottom - lay.map_rect.top) - 2.0,
+        );
+        let stats = draw_multilevel_map(
             d2d,
             inner_map,
-            alerts,
-            status.region_id,
-            self.hover_region,
-            self.hover_neighbor.as_deref(),
-            false,
-            light,
-            2.0,
-            true,
-            true,
-            self.zoom,
-            self.pan_x,
-            self.pan_y,
-            en,
+            &self.map_data,
+            &statuses,
+            &self.map_interaction,
+            &MapRenderOptions {
+                light_mode: light,
+                padding: 2.0,
+                show_labels: true,
+                include_neighbors: true,
+                zoom: self.zoom,
+                pan_x: self.pan_x,
+                pan_y: self.pan_y,
+                en,
+                lod_thresholds: LodThresholds::default(),
+                lod_mode: LodMode::Auto,
+            },
         );
+        self.active_lod = stats.active_level;
         d2d.stroke_rr(lay.map_rect, 8.0, surf.map_border, 1.0);
 
         // Floating zoom controls inside map bottom-right
@@ -537,6 +620,15 @@ impl PopupState {
         let z_hv = if light { Rgba::u8(255, 255, 255, 245) } else { Rgba::u8(42, 45, 54, 236) };
         let z_bd = if light { Rgba::u8(0, 0, 0, 42) } else { Rgba::u8(255, 255, 255, 42) };
         let z_fg = if light { Rgba::hex(0x1f2937, 1.0) } else { Rgba::hex(0xe5e7eb, 1.0) };
+
+        // Subtle LOD indicator badge inside map bottom-left
+        let lod_txt = self.active_lod.display_label(en);
+        let lod_w = (lod_txt.chars().count() as f32 * 6.5 + 18.0).max(62.0);
+        let lod_r = rectf(lay.map_rect.left + 10.0, lay.map_rect.bottom - 10.0 - 24.0, lod_w, 24.0);
+        d2d.fill_rr(lod_r, 6.0, z_bg);
+        d2d.stroke_rr(lod_r, 6.0, z_bd, 1.0);
+        let tf_lod = d2d.make_text_format("Segoe UI", 10.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        d2d.draw_text(lod_txt, &tf_lod, lod_r, z_fg);
 
         let draw_zbtn = |r: D2D_RECT_F, hovered: bool| {
             d2d.fill_rr(r, 6.0, if hovered { z_hv } else { z_bg });
@@ -744,44 +836,76 @@ impl PopupState {
             d2d.draw_text(if en { "Quit" } else { "Вийти" }, &tf_btn, lay.quit_btn, q_fg);
         }
 
-        // Hover tooltip over map (oblasts or foreign neighbor regions)
+        // Hover tooltip over map (oblasts, districts, hromadas, or foreign neighbor regions)
         if !self.drag_moved && contains(lay.map_rect, self.hover_pos.0, self.hover_pos.1) && self.hover_hit == PopupHit::Map {
-            let lines: Vec<String> = if let Some(rid) = self.hover_region {
-                if let Some(info) = region_by_id(rid) {
-                    let line2 = if *alerts.get(rid).unwrap_or(&false) {
-                        let dur = changed_at
-                            .get(rid)
-                            .map(|s| format_duration_lang(s, None, en))
-                            .unwrap_or_default();
-                        if dur.is_empty() {
-                            if en { "Alert active" } else { "Триває тривога" }.to_string()
-                        } else if en {
-                            format!("Alert active · {dur}")
-                        } else {
-                            format!("Триває тривога · {dur}")
+            let lines: Vec<String> = if let Some(ref hid) = self.map_interaction.hovered_id {
+                if let Some(feat) = self.map_data.feature_by_id(hid) {
+                    let mut out = vec![feat.display_name(en).to_string()];
+                    let meta_line = match feat.level {
+                        AdminLevel::Oblast => feat.level.singular_label(en).to_string(),
+                        AdminLevel::District => {
+                            let parent = feat
+                                .oblast_id
+                                .as_deref()
+                                .and_then(|oid| self.map_data.feature_by_id(oid))
+                                .map(|p| p.display_name(en));
+                            match parent {
+                                Some(pn) => format!("{} · {}", feat.level.singular_label(en), pn),
+                                None => feat.level.singular_label(en).to_string(),
+                            }
                         }
-                    } else if rid == status.region_id {
-                        let nb_a: Vec<&str> = neighbors_of(rid)
-                            .iter()
-                            .copied()
-                            .filter(|n| *alerts.get(n).unwrap_or(&false))
-                            .map(|n| region_by_id(n).map(|i| i.display_short(en)).unwrap_or(n))
-                            .collect();
-                        if nb_a.is_empty() {
-                            if en { "No alert" } else { "Тривоги немає" }.to_string()
-                        } else if en {
-                            format!("Alert nearby: {}", nb_a.join(", "))
-                        } else {
-                            format!("Поруч тривога: {}", nb_a.join(", "))
+                        AdminLevel::Hromada => {
+                            let parent = feat
+                                .district_id
+                                .as_deref()
+                                .and_then(|did| self.map_data.feature_by_id(did))
+                                .map(|p| p.display_name(en));
+                            match parent {
+                                Some(pn) => format!("{} · {}", feat.level.singular_label(en), pn),
+                                None => feat.level.singular_label(en).to_string(),
+                            }
                         }
-                    } else {
-                        if en { "No alert" } else { "Тривоги немає" }.to_string()
                     };
-                    vec![
-                        info.display_name(en).to_string(),
-                        line2,
-                        if en { "Click — set as my region" } else { "Клік — обрати як мій регіон" }.to_string(),
-                    ]
+                    out.push(meta_line);
+
+                    let wid_opt = feat
+                        .widget_id
+                        .as_deref()
+                        .or_else(|| self.map_data.widget_id_for_territory(&feat.id));
+                    if let Some(rid) = wid_opt {
+                        let line_st = if *alerts.get(rid).unwrap_or(&false) {
+                            let dur = changed_at
+                                .get(rid)
+                                .map(|s| format_duration_lang(s, None, en))
+                                .unwrap_or_default();
+                            if dur.is_empty() {
+                                if en { "Alert active" } else { "Триває тривога" }.to_string()
+                            } else if en {
+                                format!("Alert active · {dur}")
+                            } else {
+                                format!("Триває тривога · {dur}")
+                            }
+                        } else if rid == status.region_id {
+                            let nb_a: Vec<&str> = neighbors_of(rid)
+                                .iter()
+                                .copied()
+                                .filter(|n| *alerts.get(n).unwrap_or(&false))
+                                .map(|n| region_by_id(n).map(|i| i.display_short(en)).unwrap_or(n))
+                                .collect();
+                            if nb_a.is_empty() {
+                                if en { "No alert" } else { "Тривоги немає" }.to_string()
+                            } else if en {
+                                format!("Alert nearby: {}", nb_a.join(", "))
+                            } else {
+                                format!("Поруч тривога: {}", nb_a.join(", "))
+                            }
+                        } else {
+                            if en { "No alert" } else { "Тривоги немає" }.to_string()
+                        };
+                        out.push(line_st);
+                    }
+                    out.push(if en { "Click — select territory" } else { "Клік — обрати територію" }.to_string());
+                    out
                 } else {
                     vec![]
                 }
