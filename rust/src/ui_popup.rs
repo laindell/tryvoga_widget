@@ -24,7 +24,7 @@ use crate::d2d::{pt, rectf, D2dContext, LayeredSurface};
 use crate::event_feed::{format_relative_time, EventFeed, EventFilter, EventStatus};
 use crate::map_renderer::{
     build_status_map_from_oblast_alerts, draw_map_overlays, draw_multilevel_map,
-    hit_test_multilevel, hit_test_neighbor, load_local_shelters, AdminLevel, LodMode,
+    hit_test_multilevel, hit_test_neighbor_with_proj, load_local_shelters, AdminLevel, LodMode,
     LodThresholds, MapInteractionState, MapOverlayItem, MapProjection, MapRenderOptions,
     MultiLevelMapData, ShelterPoint, TerritoryStatus, DEFAULT_SIMPLIFY_TOLERANCES, MAX_MAP_ZOOM,
     MIN_MAP_ZOOM,
@@ -590,11 +590,27 @@ impl PopupState {
             self.geodata_dir = MultiLevelMapData::discover_geodata_dir();
             self.geodata_searched = true;
         }
-        let (_t1, t2, t3) = DEFAULT_SIMPLIFY_TOLERANCES;
+        let (t1, t2, t3) = DEFAULT_SIMPLIFY_TOLERANCES;
         if !self.map_data.is_level_loaded(AdminLevel::Oblast) {
-            self.map_data = MultiLevelMapData::from_embedded_oblasts();
+            let mut loaded_unified = false;
+            if let Some(ref dir) = self.geodata_dir {
+                let oblasts_p = dir.join("oblasts.geojson");
+                let districts_p = dir.join("districts.geojson");
+                if oblasts_p.is_file() && districts_p.is_file() {
+                    if self
+                        .map_data
+                        .load_unified_oblasts_and_districts(&oblasts_p, &districts_p, (t1, t2))
+                        .is_ok()
+                    {
+                        loaded_unified = true;
+                    }
+                }
+            }
+            if !loaded_unified {
+                self.map_data = MultiLevelMapData::from_embedded_oblasts();
+            }
         }
-        // Load districts immediately so sub-oblast overview alerts render at zoom = 1.0 (Photo 1)
+        // Fallback district load when embedded oblasts were used
         if !self.map_data.is_level_loaded(AdminLevel::District) {
             if let Some(ref dir) = self.geodata_dir {
                 let p = dir.join("districts.geojson");
@@ -718,7 +734,7 @@ impl PopupState {
             None => (None, None, None),
         };
         let new_n = if new_id.is_none() {
-            hit_test_neighbor(x, y, inner, 2.0, self.zoom, self.pan_x, self.pan_y).map(|nb| nb.id.clone())
+            hit_test_neighbor_with_proj(x, y, &proj).map(|nb| nb.id.clone())
         } else {
             None
         };
@@ -1273,6 +1289,10 @@ impl PopupState {
             &self.map_data,
             &proj,
             &cfg.region_id,
+            self.map_interaction
+                .selected_territory_id
+                .as_deref()
+                .or(self.map_interaction.selected_district_id.as_deref()),
             &overlay_items,
             &self.shelters,
             cfg.show_shelters,

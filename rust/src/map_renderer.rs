@@ -24,7 +24,7 @@ const KM_PER_DEG_LON_AT_49: f64 = 111.320 * COS_LAT;
 
 pub const MIN_MAP_ZOOM: f64 = 0.65;
 pub const MAX_MAP_ZOOM: f64 = 16.0;
-pub const DEFAULT_SIMPLIFY_TOLERANCES: (f64, f64, f64) = (0.0020, 0.0012, 0.0007);
+pub const DEFAULT_SIMPLIFY_TOLERANCES: (f64, f64, f64) = (0.0010, 0.0010, 0.0006);
 
 const COUNTRY_LABELS: &[(&str, &str, f64, f64)] = &[
     ("Польща", "Poland", 20.6, 51.4),
@@ -565,10 +565,24 @@ pub fn resolve_territory_status(
     statuses: &HashMap<String, TerritoryStatus>,
 ) -> TerritoryStatus {
     if let Some(&s) = statuses.get(&feature.id) {
+        if s == TerritoryStatus::Clear && feature.level != AdminLevel::Oblast {
+            if let Some(ref oid) = feature.oblast_id {
+                if statuses.get(oid) == Some(&TerritoryStatus::Nearby) {
+                    return TerritoryStatus::Nearby;
+                }
+            }
+        }
         return s;
     }
     if let Some(ref did) = feature.district_id {
         if let Some(&s) = statuses.get(did) {
+            if s == TerritoryStatus::Clear && feature.level != AdminLevel::Oblast {
+                if let Some(ref oid) = feature.oblast_id {
+                    if statuses.get(oid) == Some(&TerritoryStatus::Nearby) {
+                        return TerritoryStatus::Nearby;
+                    }
+                }
+            }
             return s;
         }
     }
@@ -741,6 +755,143 @@ fn perp_dist_sq(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f64 {
     (px - proj_x).powi(2) + (py - proj_y).powi(2)
 }
 
+#[inline]
+fn quantize_pt(lon: f64, lat: f64) -> (i64, i64) {
+    ((lon * 1_000_000.0).round() as i64, (lat * 1_000_000.0).round() as i64)
+}
+
+fn normalize_ring_winding(ring: &[(f32, f32)], want_ccw: bool) -> Vec<(f32, f32)> {
+    let (area, _, _) = ring_signed_area_and_centroid(ring);
+    let is_ccw = area > 0.0;
+    let mut out = ring.to_vec();
+    if out.len() >= 3 && is_ccw != want_ccw {
+        out.reverse();
+    }
+    out
+}
+
+fn dissolve_raw_rings_to_polygons(
+    raw_polys: &[(Vec<(f32, f32)>, Vec<Vec<(f32, f32)>>)],
+    simplify_tol: f64,
+) -> Vec<GeoPolygon> {
+    let mut edge_counts: HashMap<((i64, i64), (i64, i64)), u32> = HashMap::new();
+    let add_ring = |counts: &mut HashMap<((i64, i64), (i64, i64)), u32>, ring: &[(f32, f32)]| {
+        let n = ring.len();
+        if n < 3 {
+            return;
+        }
+        for i in 0..n {
+            let p0 = ring[i];
+            let p1 = ring[(i + 1) % n];
+            let a = quantize_pt(p0.0 as f64, p0.1 as f64);
+            let b = quantize_pt(p1.0 as f64, p1.1 as f64);
+            if a == b {
+                continue;
+            }
+            if let Some(rev) = counts.get_mut(&(b, a)) {
+                if *rev > 1 {
+                    *rev -= 1;
+                } else {
+                    counts.remove(&(b, a));
+                }
+            } else {
+                *counts.entry((a, b)).or_insert(0) += 1;
+            }
+        }
+    };
+
+    for (ext, holes) in raw_polys {
+        let norm_ext = normalize_ring_winding(ext, true);
+        add_ring(&mut edge_counts, &norm_ext);
+        for h in holes {
+            let norm_h = normalize_ring_winding(h, false);
+            add_ring(&mut edge_counts, &norm_h);
+        }
+    }
+
+    let mut adj: HashMap<(i64, i64), Vec<(i64, i64)>> = HashMap::new();
+    for ((a, b), count) in edge_counts {
+        let entry = adj.entry(a).or_default();
+        for _ in 0..count {
+            entry.push(b);
+        }
+    }
+
+    let mut keys: Vec<(i64, i64)> = adj.keys().copied().collect();
+    keys.sort_unstable();
+    let mut exteriors: Vec<(Vec<(f32, f32)>, GeoBBox, f64)> = Vec::new();
+    let mut holes: Vec<Vec<(f32, f32)>> = Vec::new();
+
+    for start in keys {
+        while adj.get(&start).map(|v| !v.is_empty()).unwrap_or(false) {
+            let mut path: Vec<(i64, i64)> = vec![start];
+            let mut pos: HashMap<(i64, i64), usize> = HashMap::new();
+            pos.insert(start, 0);
+            while let Some(&cur) = path.last() {
+                let Some(nxt) = adj.get_mut(&cur).and_then(|v| v.pop()) else {
+                    break;
+                };
+                if let Some(&idx) = pos.get(&nxt) {
+                    let ring_pts: Vec<(f32, f32)> = path[idx..]
+                        .iter()
+                        .map(|&(qx, qy)| {
+                            ((qx as f64 / 1_000_000.0) as f32, (qy as f64 / 1_000_000.0) as f32)
+                        })
+                        .collect();
+                    if ring_pts.len() >= 3 {
+                        let (area, _, _) = ring_signed_area_and_centroid(&ring_pts);
+                        let simp = simplify_ring(&ring_pts, simplify_tol);
+                        if simp.len() >= 3 {
+                            if area > 0.0 {
+                                if let Some(bbox) = GeoBBox::from_points(&simp) {
+                                    exteriors.push((simp, bbox, area.abs()));
+                                }
+                            } else if area < 0.0 {
+                                holes.push(simp);
+                            }
+                        }
+                    }
+                    for removed in path.drain(idx + 1..) {
+                        pos.remove(&removed);
+                    }
+                } else {
+                    pos.insert(nxt, path.len());
+                    path.push(nxt);
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<GeoPolygon> = exteriors
+        .iter()
+        .map(|(ext, bbox, _)| GeoPolygon {
+            exterior: ext.clone(),
+            holes: Vec::new(),
+            bbox: *bbox,
+        })
+        .collect();
+
+    for hole in holes {
+        let Some(&(hx, hy)) = hole.first() else {
+            continue;
+        };
+        let (hx, hy) = (hx as f64, hy as f64);
+        let mut best_idx: Option<usize> = None;
+        let mut best_area = f64::INFINITY;
+        for (i, (ext, bbox, area)) in exteriors.iter().enumerate() {
+            if *area < best_area && bbox.contains(hx, hy) && point_in_lonlat_ring(hx, hy, ext) {
+                best_area = *area;
+                best_idx = Some(i);
+            }
+        }
+        if let Some(i) = best_idx {
+            out[i].holes.push(hole);
+        }
+    }
+
+    out
+}
+
 /// Iterative Ramer-Douglas-Peucker simplification for open rings.
 pub fn simplify_ring(ring: &[(f32, f32)], tol: f64) -> Vec<(f32, f32)> {
     if tol <= 0.0 || ring.len() <= 16 {
@@ -890,10 +1041,20 @@ impl MultiLevelMapData {
             if let Some(ref wid) = f.widget_id {
                 self.widget_to_oblast.insert(wid.clone(), f.id.clone());
             }
-            combined = Some(match combined {
-                Some(b) => b.union(&f.bbox),
-                None => f.bbox,
-            });
+            if !f.is_special_city() {
+                combined = Some(match combined {
+                    Some(b) => b.union(&f.bbox),
+                    None => f.bbox,
+                });
+            }
+        }
+        if combined.is_none() {
+            for f in &self.oblasts {
+                combined = Some(match combined {
+                    Some(b) => b.union(&f.bbox),
+                    None => f.bbox,
+                });
+            }
         }
         for (i, f) in self.districts.iter().enumerate() {
             self.by_id.insert(f.id.clone(), (AdminLevel::District, i));
@@ -1128,6 +1289,173 @@ impl MultiLevelMapData {
             data.load_level_from_file(AdminLevel::Hromada, p, t3)?;
         }
         Ok(data)
+    }
+
+    pub fn load_unified_oblasts_and_districts(
+        &mut self,
+        oblasts_path: &Path,
+        districts_path: &Path,
+        simplify_tol: (f64, f64),
+    ) -> Result<(usize, usize), String> {
+        self.load_level_from_file(AdminLevel::Oblast, oblasts_path, Some(simplify_tol.0))?;
+        let raw_districts = fs::read_to_string(districts_path)
+            .map_err(|e| format!("Failed to read {}: {e}", districts_path.display()))?;
+        let root: Value =
+            serde_json::from_str(&raw_districts).map_err(|e| format!("Invalid GeoJSON: {e}"))?;
+        let features = root
+            .get("features")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "GeoJSON missing 'features' array".to_string())?;
+
+        let mut parsed_districts = Vec::with_capacity(features.len());
+        let mut raw_by_oblast: HashMap<String, Vec<(Vec<(f32, f32)>, Vec<Vec<(f32, f32)>>)>> =
+            HashMap::new();
+
+        for (idx, feat) in features.iter().enumerate() {
+            let props = feat.get("properties").and_then(|v| v.as_object());
+            let geom = match feat.get("geometry").and_then(|v| v.as_object()) {
+                Some(g) => g,
+                None => continue,
+            };
+            let gtype = geom.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let coords = match geom.get("coordinates") {
+                Some(c) => c,
+                None => continue,
+            };
+
+            let polygons = parse_geojson_polygons(gtype, coords, simplify_tol.1);
+            if polygons.is_empty() {
+                continue;
+            }
+
+            let mut bbox = polygons[0].bbox;
+            let mut total_abs_area = 0.0f64;
+            let mut best_area = -1.0f64;
+            let mut fallback_centroid = (
+                (bbox.min_lon + bbox.max_lon) * 0.5,
+                (bbox.min_lat + bbox.max_lat) * 0.5,
+            );
+            for poly in &polygons {
+                bbox = bbox.union(&poly.bbox);
+                let (ea, ecx, ecy) = ring_signed_area_and_centroid(&poly.exterior);
+                let mut net = ea.abs();
+                for h in &poly.holes {
+                    let (ha, _, _) = ring_signed_area_and_centroid(h);
+                    net = (net - ha.abs()).max(0.0);
+                }
+                total_abs_area += net;
+                if net > best_area {
+                    best_area = net;
+                    fallback_centroid = (ecx, ecy);
+                }
+            }
+
+            let prop_str = |keys: &[&str]| -> Option<String> {
+                let p = props?;
+                for &k in keys {
+                    if let Some(s) = p.get(k).and_then(|v| v.as_str()) {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            return Some(t.to_string());
+                        }
+                    }
+                }
+                None
+            };
+
+            let id = prop_str(&["id", "katottg", "code"])
+                .or_else(|| feat.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .unwrap_or_else(|| format!("district_{idx}"));
+            let name_uk = prop_str(&["name_uk", "name", "full_name_uk", "title"]).unwrap_or_else(|| id.clone());
+            let full_name_uk = prop_str(&["full_name_uk", "name_uk", "name"]).unwrap_or_else(|| name_uk.clone());
+            let name_en = prop_str(&["name_en", "english_name"]).unwrap_or_else(|| name_uk.clone());
+            let short_name_uk = prop_str(&["short_name_uk", "short_name"])
+                .unwrap_or_else(|| derive_short_name(&full_name_uk, false));
+            let short_name_en = prop_str(&["short_name_en", "short_en"])
+                .unwrap_or_else(|| derive_short_name(&name_en, true));
+            let parent_id = prop_str(&["parent_id"]);
+            let oblast_id = prop_str(&["oblast_id"]).or_else(|| parent_id.clone());
+            let district_id = prop_str(&["district_id"]).or_else(|| Some(id.clone()));
+            let widget_id = prop_str(&["widget_id"]);
+            let category = prop_str(&["category"]);
+            let centroid = props
+                .and_then(|p| p.get("centroid"))
+                .and_then(|v| v.as_array())
+                .and_then(|a| {
+                    if a.len() >= 2 {
+                        Some((a[0].as_f64()?, a[1].as_f64()?))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(fallback_centroid);
+            let area_km2 = props
+                .and_then(|p| p.get("area_km2"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or_else(|| total_abs_area * KM_PER_DEG_LAT * KM_PER_DEG_LON_AT_49);
+
+            if let Some(ref oid) = oblast_id {
+                let raw_polys = parse_geojson_polygons(gtype, coords, 0.0);
+                let skip_holes = oid == "UA01000000000013043";
+                let bucket = raw_by_oblast.entry(oid.clone()).or_default();
+                for rp in raw_polys {
+                    bucket.push((rp.exterior, if skip_holes { Vec::new() } else { rp.holes }));
+                }
+            }
+
+            parsed_districts.push(TerritoryFeature {
+                id,
+                level: AdminLevel::District,
+                name_uk,
+                full_name_uk,
+                name_en,
+                short_name_uk,
+                short_name_en,
+                parent_id,
+                oblast_id,
+                district_id,
+                widget_id,
+                category,
+                centroid,
+                bbox,
+                area_km2,
+                polygons,
+            });
+        }
+
+        for oblast in &mut self.oblasts {
+            if oblast.is_special_city() {
+                continue;
+            }
+            if let Some(raw_polys) = raw_by_oblast.get(&oblast.id) {
+                let dissolved = dissolve_raw_rings_to_polygons(raw_polys, simplify_tol.1);
+                if !dissolved.is_empty() {
+                    let mut bbox = dissolved[0].bbox;
+                    let mut total_abs_area = 0.0f64;
+                    for poly in &dissolved {
+                        bbox = bbox.union(&poly.bbox);
+                        let (ea, _, _) = ring_signed_area_and_centroid(&poly.exterior);
+                        let mut net = ea.abs();
+                        for h in &poly.holes {
+                            let (ha, _, _) = ring_signed_area_and_centroid(h);
+                            net = (net - ha.abs()).max(0.0);
+                        }
+                        total_abs_area += net;
+                    }
+                    oblast.polygons = dissolved;
+                    oblast.bbox = bbox;
+                    oblast.area_km2 = total_abs_area * KM_PER_DEG_LAT * KM_PER_DEG_LON_AT_49;
+                }
+            }
+        }
+
+        let ob_count = self.oblasts.len();
+        let di_count = parsed_districts.len();
+        self.districts = parsed_districts;
+        self.loaded_levels[AdminLevel::District.index()] = true;
+        self.uses_embedded_oblasts = false;
+        self.rebuild_indexes();
+        Ok((ob_count, di_count))
     }
 
     /// Land-only oblast dataset derived from embedded `ukraine_oblasts.json`
@@ -1592,6 +1920,7 @@ pub fn draw_map_overlays(
     data: &MultiLevelMapData,
     proj: &MapProjection,
     selected_widget_region_id: &str,
+    selected_territory_id: Option<&str>,
     items: &[MapOverlayItem],
     shelters: &[ShelterPoint],
     show_shelters: bool,
@@ -1689,13 +2018,29 @@ pub fn draw_map_overlays(
         }
     }
 
-    // 3. Home / selected region dot
-    if let Some(oid) = data.oblast_id_for_widget_id(selected_widget_region_id) {
-        if let Some(feat) = data.feature_by_id(oid) {
-            let (hx, hy) = proj.project(feat.centroid.0, feat.centroid.1);
-            if hx >= rect.left && hx <= rect.right && hy >= rect.top && hy <= rect.bottom {
-                d2d.draw_home_marker(hx, hy - 14.0, 4.2, light_mode);
-            }
+    // 3. Home / selected region dot (tracks selected hromada/district, falls back to parent oblast)
+    let home_feat = selected_territory_id
+        .and_then(|tid| data.feature_by_id(tid))
+        .or_else(|| {
+            data.oblast_id_for_widget_id(selected_widget_region_id)
+                .and_then(|oid| data.feature_by_id(oid))
+        });
+    if let Some(feat) = home_feat {
+        let (hx, hy) = proj.project(feat.centroid.0, feat.centroid.1);
+        let mut my = hy;
+        let cand_y = hy - 11.0;
+        let (ulon, ulat) = proj.unproject(hx, cand_y);
+        if feat.polygons.is_empty()
+            || feat.polygons.iter().any(|p| p.contains_point(ulon, ulat))
+        {
+            my = cand_y;
+        }
+        if hx >= rect.left - 8.0
+            && hx <= rect.right + 8.0
+            && my >= rect.top - 8.0
+            && my <= rect.bottom + 8.0
+        {
+            d2d.draw_home_marker(hx, my, 4.2, light_mode);
         }
     }
 
@@ -1880,24 +2225,62 @@ pub fn draw_multilevel_map(
     let selected_district_id = interaction.selected_district_id.as_deref();
     let hovered_id = interaction.hovered_id.as_deref();
 
+    let sel_oblast_feat = selected_oblast_id.and_then(|oid| data.feature_by_id(oid));
+    let sel_oblast_widget_id = sel_oblast_feat.and_then(|f| f.widget_id.as_deref());
+    let sel_oblast_status = sel_oblast_feat
+        .map(|f| resolve_territory_status(f, statuses))
+        .unwrap_or(TerritoryStatus::NoData);
+    let sel_oblast_is_calm = matches!(sel_oblast_status, TerritoryStatus::Clear | TerritoryStatus::Nearby);
+    let sel_neighbors: HashSet<&'static str> = sel_oblast_widget_id
+        .map(|wid| neighbors_of(wid).iter().copied().collect())
+        .unwrap_or_default();
+    let is_neighbor_oblast = |f: &TerritoryFeature| -> bool {
+        if sel_neighbors.is_empty() {
+            return false;
+        }
+        let wid = f
+            .widget_id
+            .as_deref()
+            .or_else(|| {
+                f.oblast_id
+                    .as_deref()
+                    .and_then(|oid| data.feature_by_id(oid))
+                    .and_then(|o| o.widget_id.as_deref())
+            });
+        wid.map(|w| sel_neighbors.contains(w)).unwrap_or(false)
+    };
+
     let style_for = |f: &TerritoryFeature| -> (Rgba, Rgba, f32, bool, bool) {
         let st = resolve_territory_status(f, statuses);
-        let is_sel = selected_id == Some(f.id.as_str())
+        let is_sel_direct = selected_id == Some(f.id.as_str())
             || (f.level == AdminLevel::Oblast
                 && selected_id.is_none()
                 && selected_oblast_id == Some(f.id.as_str()));
+        let is_in_sel_oblast = selected_oblast_id.is_some()
+            && ((f.level == AdminLevel::Oblast && selected_oblast_id == Some(f.id.as_str()))
+                || f.oblast_id.as_deref() == selected_oblast_id);
+        let use_sel_fill = is_sel_direct
+            || (is_in_sel_oblast
+                && match st {
+                    TerritoryStatus::Clear => sel_oblast_status == TerritoryStatus::Clear,
+                    TerritoryStatus::Alert => true,
+                    _ => false,
+                });
         let is_hov = hovered_id == Some(f.id.as_str());
-        let mut fill = status_fill_color(&pal, st, is_sel);
-        let mut border = status_border_color(&pal, st, is_sel);
+        let mut fill = status_fill_color(&pal, st, use_sel_fill);
+        if st == TerritoryStatus::Clear && !use_sel_fill && is_neighbor_oblast(f) {
+            fill = pal.ext.nb_calm;
+        }
+        let mut border = status_border_color(&pal, st, is_sel_direct);
         let mut w: f32 = match f.level {
             AdminLevel::Oblast => {
-                if is_sel { 1.9 } else { 0.85 }
+                if is_sel_direct { 1.9 } else { 0.85 }
             }
             AdminLevel::District => {
-                if is_sel { 1.7 } else { 0.65 }
+                if is_sel_direct { 1.7 } else { 0.65 }
             }
             AdminLevel::Hromada => {
-                if is_sel { 1.6 } else { 0.55 }
+                if is_sel_direct { 1.6 } else { 0.55 }
             }
         };
         if is_hov {
@@ -1909,7 +2292,40 @@ pub fn draw_multilevel_map(
             border = pal.hover_border;
             w = w.max(1.6);
         }
-        (fill, border, w, is_sel, is_hov)
+        (fill, border, w, is_sel_direct, is_hov)
+    };
+
+    let has_district_statuses = !data.districts.is_empty()
+        && data.districts.iter().any(|d| statuses.contains_key(&d.id));
+    let draw_non_bleeding_base_oblasts = |d2d: &D2dContext,
+                                          step: f32,
+                                          fill_brush: &ID2D1SolidColorBrush,
+                                          border_brush: &ID2D1SolidColorBrush,
+                                          check_partial_children: bool| {
+        for f in &data.oblasts {
+            if f.is_special_city() || !f.bbox.intersects(&vis) {
+                continue;
+            }
+            let st = resolve_territory_status(f, statuses);
+            let is_partial = st == TerritoryStatus::PartialAlert
+                || (check_partial_children
+                    && st == TerritoryStatus::Warning
+                    && data.districts.iter().any(|d| {
+                        d.oblast_id.as_deref() == Some(f.id.as_str())
+                            && statuses.get(&d.id) == Some(&TerritoryStatus::Clear)
+                    }));
+            let base_fill = if is_partial {
+                if is_neighbor_oblast(f) {
+                    pal.ext.nb_calm
+                } else {
+                    pal.clear_fill
+                }
+            } else {
+                style_for(f).0
+            };
+            set_col(fill_brush, base_fill);
+            draw_feature_fill_and_stroke(d2d, f, &proj, step, fill_brush, border_brush, 0.0, true, false);
+        }
     };
 
     // --- 1. Base & active geometry layers ---
@@ -1918,10 +2334,11 @@ pub fn draw_multilevel_map(
 
     match active_level {
         AdminLevel::Oblast => {
-            let use_district_overview = opts.show_district_overview
-                && !data.districts.is_empty()
-                && data.districts.iter().any(|d| statuses.contains_key(&d.id));
+            let use_district_overview = opts.show_district_overview && has_district_statuses;
             if use_district_overview {
+                if !data.uses_embedded_oblasts {
+                    draw_non_bleeding_base_oblasts(d2d, 0.75, &fill_brush, &border_brush, true);
+                }
                 for f in &data.districts {
                     if !f.bbox.intersects(&vis) {
                         continue;
@@ -1939,12 +2356,14 @@ pub fn draw_multilevel_map(
                     }
                 }
                 // Crisp oblast boundaries over sub-oblast districts
-                set_col(&border_brush, pal.oblast_overlay_border);
-                for f in &data.oblasts {
-                    if f.is_special_city() || !f.bbox.intersects(&vis) {
-                        continue;
+                if !data.uses_embedded_oblasts {
+                    set_col(&border_brush, pal.oblast_overlay_border);
+                    for f in &data.oblasts {
+                        if f.is_special_city() || !f.bbox.intersects(&vis) {
+                            continue;
+                        }
+                        draw_feature_fill_and_stroke(d2d, f, &proj, 0.75, &fill_brush, &border_brush, 1.1, false, true);
                     }
-                    draw_feature_fill_and_stroke(d2d, f, &proj, 0.75, &fill_brush, &border_brush, 1.05, false, true);
                 }
             } else {
                 // Non-special oblasts first
@@ -1984,26 +2403,9 @@ pub fn draw_multilevel_map(
             }
         }
         AdminLevel::District => {
-            // Base oblast fill for any uncovered territories when using unified GeoJSON
+            // Non-bleeding base oblast fill (fills Crimea holes cleanly)
             if !data.uses_embedded_oblasts {
-                for f in &data.oblasts {
-                    if !f.bbox.intersects(&vis) {
-                        continue;
-                    }
-                    let (fill, border, w, is_sel, is_hov) = style_for(f);
-                    set_col(&fill_brush, fill);
-                    set_col(&border_brush, border);
-                    draw_feature_fill_and_stroke(d2d, f, &proj, 0.85, &fill_brush, &border_brush, w, true, true);
-                    if f.is_special_city() {
-                        features_drawn += 1;
-                        if is_sel {
-                            deferred_sel.push(f);
-                        }
-                        if is_hov {
-                            deferred_hov.push(f);
-                        }
-                    }
-                }
+                draw_non_bleeding_base_oblasts(d2d, 0.85, &fill_brush, &border_brush, has_district_statuses);
             }
             // Visible districts
             for f in &data.districts {
@@ -2022,35 +2424,37 @@ pub fn draw_multilevel_map(
                     deferred_hov.push(f);
                 }
             }
-            // Subtle oblast boundary overlay only when oblasts share geometry source with districts
+            // Crisp oblast boundary overlay & special cities on top
             if !data.uses_embedded_oblasts {
                 set_col(&border_brush, pal.oblast_overlay_border);
                 for f in &data.oblasts {
-                    if !f.bbox.intersects(&vis) {
+                    if f.is_special_city() || !f.bbox.intersects(&vis) {
                         continue;
                     }
-                    draw_feature_fill_and_stroke(d2d, f, &proj, 0.85, &fill_brush, &border_brush, 1.15, false, true);
+                    draw_feature_fill_and_stroke(d2d, f, &proj, 0.85, &fill_brush, &border_brush, 1.2, false, true);
+                }
+            }
+            for f in &data.oblasts {
+                if !f.is_special_city() || !f.bbox.intersects(&vis) {
+                    continue;
+                }
+                let (fill, border, w, is_sel, is_hov) = style_for(f);
+                set_col(&fill_brush, fill);
+                set_col(&border_brush, border);
+                draw_feature_fill_and_stroke(d2d, f, &proj, 0.70, &fill_brush, &border_brush, w, true, true);
+                features_drawn += 1;
+                if is_sel {
+                    deferred_sel.push(f);
+                }
+                if is_hov {
+                    deferred_hov.push(f);
                 }
             }
         }
         AdminLevel::Hromada => {
-            // Base oblast fill only when using unified GeoJSON (fallback for Kyiv/Sevastopol)
+            // Non-bleeding base oblast fill (fills Crimea holes cleanly)
             if !data.uses_embedded_oblasts {
-                for f in &data.oblasts {
-                    if !f.bbox.intersects(&vis) {
-                        continue;
-                    }
-                    let (fill, border, w, is_sel, is_hov) = style_for(f);
-                    set_col(&fill_brush, fill);
-                    set_col(&border_brush, border);
-                    draw_feature_fill_and_stroke(d2d, f, &proj, 0.90, &fill_brush, &border_brush, w, true, true);
-                    if f.is_special_city() && is_sel {
-                        deferred_sel.push(f);
-                    }
-                    if f.is_special_city() && is_hov {
-                        deferred_hov.push(f);
-                    }
-                }
+                draw_non_bleeding_base_oblasts(d2d, 0.90, &fill_brush, &border_brush, has_district_statuses);
             }
             // Fallback district layer (so AR Crimea's 10 districts stay visible without fabricated hromadas)
             for f in &data.districts {
@@ -2096,10 +2500,25 @@ pub fn draw_multilevel_map(
             if !data.uses_embedded_oblasts {
                 set_col(&border_brush, pal.oblast_overlay_border);
                 for f in &data.oblasts {
-                    if !f.bbox.intersects(&vis) {
+                    if f.is_special_city() || !f.bbox.intersects(&vis) {
                         continue;
                     }
                     draw_feature_fill_and_stroke(d2d, f, &proj, 0.90, &fill_brush, &border_brush, 1.35, false, true);
+                }
+            }
+            for f in &data.oblasts {
+                if !f.is_special_city() || !f.bbox.intersects(&vis) {
+                    continue;
+                }
+                let (fill, border, w, is_sel, is_hov) = style_for(f);
+                set_col(&fill_brush, fill);
+                set_col(&border_brush, border);
+                draw_feature_fill_and_stroke(d2d, f, &proj, 0.75, &fill_brush, &border_brush, w, true, true);
+                if is_sel {
+                    deferred_sel.push(f);
+                }
+                if is_hov {
+                    deferred_hov.push(f);
                 }
             }
         }
@@ -2118,7 +2537,38 @@ pub fn draw_multilevel_map(
         }
     }
 
-    // --- 2. Distinct Selected District Highlight pass ---
+    // --- 2. Priority oblast border highlights (neighbor alerts + selected oblast) ---
+    if sel_oblast_is_calm {
+        set_col(&border_brush, pal.nearby_border);
+        for f in &data.oblasts {
+            if f.is_special_city() || !f.bbox.intersects(&vis) || !is_neighbor_oblast(f) {
+                continue;
+            }
+            let st = resolve_territory_status(f, statuses);
+            if matches!(
+                st,
+                TerritoryStatus::Alert | TerritoryStatus::PartialAlert | TerritoryStatus::Warning
+            ) {
+                draw_feature_fill_and_stroke(d2d, f, &proj, 0.75, &fill_brush, &border_brush, 1.6, false, true);
+            }
+        }
+    }
+    if let Some(sel_obl) = sel_oblast_feat {
+        if sel_obl.bbox.intersects(&vis) {
+            let col = match sel_oblast_status {
+                TerritoryStatus::Alert | TerritoryStatus::PartialAlert => pal.alert_sel_border,
+                TerritoryStatus::Warning => pal.warning_border,
+                TerritoryStatus::Nearby => pal.nearby_border,
+                TerritoryStatus::Uncertain => pal.uncertain_border,
+                TerritoryStatus::Clear => pal.clear_sel_border,
+                TerritoryStatus::NoData => pal.no_data_border,
+            };
+            set_col(&border_brush, col);
+            draw_feature_fill_and_stroke(d2d, sel_obl, &proj, 0.75, &fill_brush, &border_brush, 2.0, false, true);
+        }
+    }
+
+    // --- 3. Distinct Selected District Highlight pass ---
     if let Some(did) = selected_district_id {
         if let Some(dfeat) = data.feature_by_id(did) {
             if dfeat.level == AdminLevel::District && dfeat.bbox.intersects(&vis) {
@@ -2131,7 +2581,7 @@ pub fn draw_multilevel_map(
                     0.75,
                     &fill_brush,
                     &border_brush,
-                    2.2,
+                    2.1,
                     true,
                     true,
                 );
@@ -2139,8 +2589,11 @@ pub fn draw_multilevel_map(
         }
     }
 
-    // --- 3. Deferred priority outlines (selected & hovered on top) ---
+    // --- 4. Deferred priority outlines (selected & hovered on top) ---
     for f in deferred_sel {
+        if selected_oblast_id == Some(f.id.as_str()) {
+            continue;
+        }
         let st = resolve_territory_status(f, statuses);
         let col = if f.level == AdminLevel::District {
             pal.sel_district_border
@@ -2416,6 +2869,19 @@ pub fn hit_test_region(
     None
 }
 
+pub fn hit_test_neighbor_with_proj(
+    px: f32,
+    py: f32,
+    proj: &MapProjection,
+) -> Option<&'static NeighborRegion> {
+    for nb in load_neighbor_data().regions.iter().rev() {
+        if nb.rings.iter().any(|r| point_in_proj_ring(px, py, r, proj)) {
+            return Some(nb);
+        }
+    }
+    None
+}
+
 pub fn hit_test_neighbor(
     px: f32,
     py: f32,
@@ -2426,12 +2892,7 @@ pub fn hit_test_neighbor(
     pan_y: f64,
 ) -> Option<&'static NeighborRegion> {
     let proj = MapProjection::new(rect, padding, true, zoom, pan_x, pan_y);
-    for nb in load_neighbor_data().regions.iter().rev() {
-        if nb.rings.iter().any(|r| point_in_proj_ring(px, py, r, &proj)) {
-            return Some(nb);
-        }
-    }
-    None
+    hit_test_neighbor_with_proj(px, py, &proj)
 }
 
 fn lighten(c: Rgba, factor: f32) -> Rgba {
@@ -3213,10 +3674,167 @@ mod tests {
             assert!(surf.ensure(pw, ph));
             assert!(surf.begin_draw(&d2d, dpr));
             let proj = MapProjection::from_bounds(data.bounds, rect, 4.0, false, 1.0, 0.0, 0.0);
-            draw_map_overlays(&d2d, rect, &data, &proj, "kyiv_oblast", &items, &shelters, true, false);
+            draw_map_overlays(
+                &d2d,
+                rect,
+                &data,
+                &proj,
+                "kyiv_oblast",
+                Some("UA0101"),
+                &items,
+                &shelters,
+                true,
+                false,
+            );
             unsafe { let _ = d2d.dc_rt.EndDraw(None, None); }
             let px = surf.copy_bgra_pixels().unwrap();
             assert!(px.iter().any(|&b| b != 0));
         }
+
+        // Verify home marker moves with selected district/territory
+        assert!(surf.ensure(320, 200));
+        let proj = MapProjection::from_bounds(data.bounds, rect, 4.0, false, 1.0, 0.0, 0.0);
+        assert!(surf.begin_draw(&d2d, 1.0));
+        draw_map_overlays(&d2d, rect, &data, &proj, "kyiv_oblast", Some("UA0101"), &[], &[], false, false);
+        unsafe { let _ = d2d.dc_rt.EndDraw(None, None); }
+        let px_d1 = surf.copy_bgra_pixels().unwrap();
+
+        assert!(surf.begin_draw(&d2d, 1.0));
+        draw_map_overlays(&d2d, rect, &data, &proj, "kyiv_oblast", Some("UA0102"), &[], &[], false, false);
+        unsafe { let _ = d2d.dc_rt.EndDraw(None, None); }
+        let px_d2 = surf.copy_bgra_pixels().unwrap();
+        assert_ne!(px_d1, px_d2, "home marker must track the selected district");
+    }
+
+    #[test]
+    fn test_dissolved_oblasts_from_real_districts_are_land_only_and_aligned() {
+        let Some(dir) = MultiLevelMapData::discover_geodata_dir() else {
+            return;
+        };
+        let (t1, t2, _t3) = DEFAULT_SIMPLIFY_TOLERANCES;
+        let mut data = MultiLevelMapData::new();
+        let (ob_cnt, di_cnt) = data
+            .load_unified_oblasts_and_districts(
+                &dir.join("oblasts.geojson"),
+                &dir.join("districts.geojson"),
+                (t1, t2),
+            )
+            .expect("load unified oblasts and districts");
+
+        assert!(!data.uses_embedded_oblasts);
+        assert_eq!(ob_cnt, 27);
+        assert_eq!(di_cnt, 136);
+        assert_eq!(data.oblasts.len(), 27);
+        assert_eq!(data.districts.len(), 136);
+
+        let crimea = data
+            .feature_by_id("UA01000000000013043")
+            .expect("AR Crimea");
+        assert!(
+            crimea.polygons.iter().all(|p| p.holes.is_empty()),
+            "dissolved AR Crimea must have no inner holes"
+        );
+        assert!(
+            crimea.bbox.min_lat >= 44.38,
+            "AR Crimea must be land-only, got min_lat={}",
+            crimea.bbox.min_lat
+        );
+
+        let odesa = data.feature_by_id("UA51000000000030770").expect("Odesa");
+        assert!(
+            odesa.bbox.min_lat >= 45.19,
+            "Odesa must be land-only, got min_lat={}",
+            odesa.bbox.min_lat
+        );
+
+        let zaporizhzhia = data
+            .feature_by_id("UA23000000000064947")
+            .expect("Zaporizhzhia");
+        assert!(
+            zaporizhzhia.bbox.min_lat >= 46.25,
+            "Zaporizhzhia must be land-only, got min_lat={}",
+            zaporizhzhia.bbox.min_lat
+        );
+
+        let rect = rectf(0.0, 0.0, 658.0, 398.0);
+        let proj = MapProjection::from_bounds(data.bounds, rect, 2.0, true, 5.0, 0.0, 0.0);
+        let (sx, sy) = proj.project(34.1024, 44.9521);
+        let sh = hit_test_multilevel(&data, sx, sy, &proj, AdminLevel::District).unwrap();
+        assert_eq!(sh.level, AdminLevel::Oblast);
+        assert_eq!(sh.id, "UA01000000000013043");
+    }
+
+    #[test]
+    fn test_selected_oblast_clear_and_nearby_highlight_in_district_overview() {
+        let data = MultiLevelMapData::from_geojson_strs(
+            Some(TEST_OBLASTS_GEOJSON),
+            Some(TEST_DISTRICTS_GEOJSON),
+            Some(TEST_HROMADAS_GEOJSON),
+            None,
+        )
+        .expect("parse synthetic");
+
+        let d1 = data.feature_by_id("UA0101").expect("UA0101");
+        let mut nearby_statuses = HashMap::new();
+        nearby_statuses.insert("UA01".to_string(), TerritoryStatus::Nearby);
+        nearby_statuses.insert("UA0101".to_string(), TerritoryStatus::Clear);
+        nearby_statuses.insert("UA0102".to_string(), TerritoryStatus::Clear);
+        nearby_statuses.insert("UA03".to_string(), TerritoryStatus::Alert);
+        nearby_statuses.insert("UA0301".to_string(), TerritoryStatus::Alert);
+        assert_eq!(
+            resolve_territory_status(d1, &nearby_statuses),
+            TerritoryStatus::Nearby
+        );
+
+        let d2d = D2dContext::new().expect("D2D context");
+        let mut surf = LayeredSurface::new();
+        assert!(surf.ensure(360, 220));
+        let rect = rectf(0.0, 0.0, 360.0, 220.0);
+
+        let mut clear_statuses = HashMap::new();
+        clear_statuses.insert("UA01".to_string(), TerritoryStatus::Clear);
+        clear_statuses.insert("UA0101".to_string(), TerritoryStatus::Clear);
+        clear_statuses.insert("UA0102".to_string(), TerritoryStatus::Clear);
+        clear_statuses.insert("UA03".to_string(), TerritoryStatus::Clear);
+        clear_statuses.insert("UA0301".to_string(), TerritoryStatus::Clear);
+
+        let render_px = |s: &mut LayeredSurface,
+                         st: &HashMap<String, TerritoryStatus>,
+                         inter: &MapInteractionState| {
+            assert!(s.begin_draw(&d2d, 1.0));
+            let _ = draw_multilevel_map(
+                &d2d,
+                rect,
+                &data,
+                st,
+                inter,
+                &MapRenderOptions {
+                    zoom: 1.0,
+                    show_district_overview: true,
+                    ..Default::default()
+                },
+            );
+            unsafe {
+                let _ = d2d.dc_rt.EndDraw(None, None);
+            }
+            s.copy_bgra_pixels().unwrap()
+        };
+
+        let inter_none = MapInteractionState::default();
+        let mut inter_sel = MapInteractionState::default();
+        inter_sel.select_territory(&data, "UA01");
+
+        let px_unselected = render_px(&mut surf, &clear_statuses, &inter_none);
+        let px_clear_sel = render_px(&mut surf, &clear_statuses, &inter_sel);
+        let px_nearby_sel = render_px(&mut surf, &nearby_statuses, &inter_sel);
+
+        assert_ne!(
+            px_unselected, px_clear_sel,
+            "selecting a Clear oblast must highlight its fill and border"
+        );
+        assert_ne!(
+            px_clear_sel, px_nearby_sel,
+            "Nearby oblast highlight must render distinctly from Clear"
+        );
     }
 }
