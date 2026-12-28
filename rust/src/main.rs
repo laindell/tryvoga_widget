@@ -43,7 +43,7 @@ use windows::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, KillTimer,
     LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
     ShowWindow, TrackPopupMenuEx, TranslateMessage, CW_USEDEFAULT, HICON,
@@ -60,8 +60,8 @@ use api::{
     GeoResult,
 };
 use background_sync::{
-    evaluate_transition_notifications, probe_all_providers, show_tray_notification,
-    BackgroundSyncState, ProviderProbeStatus,
+    create_tray_status_icon, evaluate_transition_notifications, probe_all_providers,
+    show_tray_notification, BackgroundSyncState, ProviderProbeStatus,
 };
 use config::{
     is_autostart_enabled, log_info, log_warn, read_clipboard_text, set_autostart, to_wide_null,
@@ -189,44 +189,11 @@ fn trim_working_set() {
     }
 }
 
-fn create_tray_dot_icon(level: AlertLevel) -> HICON {
-    let col: [u8; 3] = match level {
-        AlertLevel::Alert => [0x52, 0x5a, 0xff],     // BGR for #ff5a52 (red)
-        AlertLevel::Warning => [0x4e, 0xc1, 0xf2],   // BGR for #f2c14e (yellow)
-        AlertLevel::Nearby => [0xff, 0x7c, 0xb7],    // BGR for #b77cff (amethyst-violet)
-        AlertLevel::Uncertain => [0xb6, 0x72, 0xf4], // BGR for #f472b6 (rose-pink)
-        AlertLevel::Clear => [0x88, 0xc2, 0x56],     // BGR for #56c288 (green)
-        AlertLevel::NoData | AlertLevel::Error => [0x8b, 0x85, 0x85],
-    };
-    let mut xor_bits = [0u8; 16 * 16 * 4];
-    let mut and_mask = [0xFFu8; 16 * 2];
-    for y in 0..16 {
-        for x in 0..16 {
-            let dx = x as f32 - 7.5;
-            let dy = y as f32 - 7.5;
-            let d = (dx * dx + dy * dy).sqrt();
-            if d <= 6.2 {
-                let i = (y * 16 + x) * 4;
-                xor_bits[i] = col[0];
-                xor_bits[i + 1] = col[1];
-                xor_bits[i + 2] = col[2];
-                xor_bits[i + 3] = 255;
-                let byte = y * 2 + (x / 8);
-                let bit = 7 - (x % 8);
-                and_mask[byte] &= !(1u8 << bit);
-            }
-        }
-    }
-    unsafe {
-        CreateIcon(None, 16, 16, 1, 32, and_mask.as_ptr(), xor_bits.as_ptr()).unwrap_or_default()
-    }
-}
-
 fn update_tray_icon(app: &mut AppState, level: AlertLevel, tip: &str, add: bool) {
     if !add && app.tray_level == Some(level) {
         return;
     }
-    let new_icon = create_tray_dot_icon(level);
+    let new_icon = create_tray_status_icon(level).unwrap_or_default();
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: app.pill_hwnd,

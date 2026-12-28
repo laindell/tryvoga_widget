@@ -562,6 +562,199 @@ pub fn create_notification_badge_icon(level: AlertLevel) -> Option<HICON> {
     }
 }
 
+#[inline]
+fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hw - r);
+    let qy = (py - cy).abs() - (hh - r);
+    let out_x = qx.max(0.0);
+    let out_y = qy.max(0.0);
+    (out_x * out_x + out_y * out_y).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+#[inline]
+fn point_in_f32_ring(x: f32, y: f32, ring: &[(f32, f32)]) -> bool {
+    let n = ring.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = ring[i];
+        let (xj, yj) = ring[j];
+        let denom = if (yj - yi).abs() < 1e-6 { 1e-6 } else { yj - yi };
+        if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / denom + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Builds a distinctive anti-aliased 32x32 tray icon: dark rounded tile with
+/// the real Ukraine map silhouette and a crisp top-right status dot (so it never
+/// looks like Discord's plain green circle). Caller must call `DestroyIcon`.
+pub fn create_tray_status_icon(level: AlertLevel) -> Option<HICON> {
+    const SZ: i32 = 32;
+    const COS_LAT: f64 = 0.6560590289905073;
+
+    let (dot_hex, map_hex, border_hex, wash_hex) = match level {
+        AlertLevel::Alert => (0xff5a52u32, 0xffd6d3u32, 0xd93829u32, 0xb83932u32),
+        AlertLevel::Warning => (0xf2c14eu32, 0xfff3c4u32, 0xc98a12u32, 0xa17218u32),
+        AlertLevel::Nearby => (0xb77cffu32, 0xede3ffu32, 0x7c3aedu32, 0x6d35b8u32),
+        AlertLevel::Uncertain => (0xf472b6u32, 0xfce7f3u32, 0xbe185du32, 0x9d174du32),
+        AlertLevel::Clear => (0x56c288u32, 0xe5e7ebu32, 0x2f8f5bu32, 0x1e6b43u32),
+        AlertLevel::NoData | AlertLevel::Error => (0x85858bu32, 0xcbd5e1u32, 0x52525bu32, 0x3f3f46u32),
+    };
+    let tile_bg = hex_rgb(0x181a20);
+    let dot_col = hex_rgb(dot_hex);
+    let map_col = hex_rgb(map_hex);
+    let border_col = hex_rgb(border_hex);
+    let wash_col = hex_rgb(wash_hex);
+
+    // Pre-project Ukraine oblast polygons into icon space [4.0..27.5] x [7.0..25.5]
+    let geom = crate::regions::load_map_geometry();
+    let (min_lon, min_lat, max_lon, max_lat) = geom.bounds;
+    let world_w = ((max_lon - min_lon) * COS_LAT).max(1e-6);
+    let world_h = (max_lat - min_lat).max(1e-6);
+    let box_x0 = 4.0f64;
+    let box_y0 = 7.0f64;
+    let box_w = 23.5f64;
+    let box_h = 18.5f64;
+    let scale = (box_w / world_w).min(box_h / world_h);
+    let ox = box_x0 + (box_w - world_w * scale) * 0.5;
+    let oy = box_y0 + (box_h - world_h * scale) * 0.5;
+
+    let mut proj_rings: Vec<((f32, f32, f32, f32), Vec<(f32, f32)>)> = Vec::new();
+    for (_rid, rings) in &geom.polygons {
+        for ring in rings {
+            if ring.len() < 3 {
+                continue;
+            }
+            let mut pr = Vec::with_capacity(ring.len());
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for &(lon, lat) in ring {
+                let sx = (ox + (lon as f64 - min_lon) * COS_LAT * scale) as f32;
+                let sy = (oy + (max_lat - lat as f64) * scale) as f32;
+                if sx < x0 { x0 = sx; }
+                if sx > x1 { x1 = sx; }
+                if sy < y0 { y0 = sy; }
+                if sy > y1 { y1 = sy; }
+                pr.push((sx, sy));
+            }
+            proj_rings.push(((x0, y0, x1, y1), pr));
+        }
+    }
+
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = SZ;
+    bmi.bmiHeader.biHeight = -SZ;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB.0;
+
+    let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    unsafe {
+        let color_bmp: HBITMAP =
+            CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0).ok()?;
+        if bits_ptr.is_null() {
+            let _ = DeleteObject(color_bmp);
+            return None;
+        }
+        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (SZ * SZ * 4) as usize);
+        let tile_cx = 15.5f32;
+        let tile_cy = 15.5f32;
+        let tile_half = 14.0f32;
+        let tile_r = 7.0f32;
+        let dot_cx = 25.5f32;
+        let dot_cy = 6.5f32;
+        let dot_r = 4.6f32;
+        let halo_r = 6.2f32;
+
+        for y in 0..SZ {
+            for x in 0..SZ {
+                let px = x as f32;
+                let py = y as f32;
+                let d_tile = rounded_rect_sdf(px, py, tile_cx, tile_cy, tile_half, tile_half, tile_r);
+                let d_dot = ((px - dot_cx).powi(2) + (py - dot_cy).powi(2)).sqrt() - dot_r;
+                let tile_a = smooth_cov(d_tile);
+                let dot_a = smooth_cov(d_dot);
+                let out_a = tile_a.max(dot_a);
+                let idx = ((y * SZ + x) * 4) as usize;
+                if out_a <= 0.001 {
+                    pixels[idx] = 0;
+                    pixels[idx + 1] = 0;
+                    pixels[idx + 2] = 0;
+                    pixels[idx + 3] = 0;
+                    continue;
+                }
+
+                // Dark tile with subtle lower-left diagonal wash matching app identity
+                let diag = (((31.0 - px) + py) / 62.0).clamp(0.0, 1.0);
+                let wash_a = (diag - 0.35).max(0.0) * 0.55;
+                let mut rgb = blend_rgb(tile_bg, wash_col, wash_a);
+
+                // Subtle status-tinted inner border
+                let rim_band = smooth_cov((d_tile + 0.7).abs() - 0.7);
+                rgb = blend_rgb(rgb, border_col, rim_band * 0.85);
+
+                // 2x2 supersampled Ukraine silhouette
+                if px >= box_x0 as f32 - 1.0
+                    && px <= (box_x0 + box_w) as f32 + 1.0
+                    && py >= box_y0 as f32 - 1.0
+                    && py <= (box_y0 + box_h) as f32 + 1.0
+                {
+                    let mut hits = 0u32;
+                    for &(ox_s, oy_s) in &[(-0.25f32, -0.25f32), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)] {
+                        let sx = px + ox_s;
+                        let sy = py + oy_s;
+                        for &((x0, y0, x1, y1), ref ring) in &proj_rings {
+                            if sx >= x0 && sx <= x1 && sy >= y0 && sy <= y1 && point_in_f32_ring(sx, sy, ring) {
+                                hits += 1;
+                                break;
+                            }
+                        }
+                    }
+                    if hits > 0 {
+                        rgb = blend_rgb(rgb, map_col, hits as f32 * 0.25);
+                    }
+                }
+
+                // Dark cutout halo around the top-right status dot for sharp separation
+                let d_halo = ((px - dot_cx).powi(2) + (py - dot_cy).powi(2)).sqrt() - halo_r;
+                let halo_a = smooth_cov(d_halo);
+                if halo_a > 0.001 && tile_a > 0.001 {
+                    rgb = blend_rgb(rgb, tile_bg, halo_a);
+                }
+
+                // Top-right colored status indicator dot
+                if dot_a > 0.001 {
+                    rgb = blend_rgb(rgb, dot_col, dot_a / out_a);
+                }
+
+                pixels[idx] = (rgb[2] * out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                pixels[idx + 1] = (rgb[1] * out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                pixels[idx + 2] = (rgb[0] * out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                pixels[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+
+        let mask_bmp: HBITMAP = CreateBitmap(SZ, SZ, 1, 1, None);
+        let ii = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let icon = CreateIconIndirect(&ii).ok();
+        let _ = DeleteObject(mask_bmp);
+        let _ = DeleteObject(color_bmp);
+        icon
+    }
+}
+
 /// Sends a native Windows tray balloon notification with a severity-matched custom badge icon.
 pub fn show_tray_notification(pill_hwnd: HWND, title: &str, body: &str, level: AlertLevel) {
     if title.is_empty() && body.is_empty() {
@@ -733,6 +926,26 @@ mod tests {
             let icon = create_notification_badge_icon(lvl)
                 .expect(&format!("badge icon for {lvl:?}"));
             assert!(!icon.0.is_null(), "icon handle must be non-null for {lvl:?}");
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+        }
+    }
+
+    #[test]
+    fn test_tray_status_icons_created_for_all_levels() {
+        for lvl in [
+            AlertLevel::Alert,
+            AlertLevel::Warning,
+            AlertLevel::Nearby,
+            AlertLevel::Clear,
+            AlertLevel::Uncertain,
+            AlertLevel::NoData,
+            AlertLevel::Error,
+        ] {
+            let icon = create_tray_status_icon(lvl)
+                .expect(&format!("tray icon for {lvl:?}"));
+            assert!(!icon.0.is_null(), "tray icon handle must be non-null for {lvl:?}");
             unsafe {
                 let _ = DestroyIcon(icon);
             }
