@@ -34,10 +34,12 @@ use crate::provider::{
     ProviderSourceInfo, ResponseTiming, TerritoryAlertRecord, TerritoryAlertState,
 };
 use crate::regions::normalize_region_name;
+use crate::threat_categories::{ThreatCategoryId, ThreatCategoryRegistry};
 
 const USER_AGENT: &str = "TryvogaWidget/2.0-rs (+https://api.alerts.in.ua)";
 const ALERTS_HOST: &str = "api.alerts.in.ua";
 pub const ALERTS_V2_ACTIVE_PATH: &str = "/v2/alerts/active.json";
+pub const ALERTS_V1_ACTIVE_PATH: &str = "/v1/alerts/active.json";
 const WINHTTP_ERROR_TIMEOUT: u32 = 12002;
 const WINHTTP_QUERY_LAST_MODIFIED: u32 = 11;
 const WINHTTP_QUERY_RETRY_AFTER: u32 = 46;
@@ -662,11 +664,48 @@ fn parse_alerts_array(
                 .or_else(|| obj.get("updated_at")),
             "started_at",
         )?;
+fn extract_threat_category_from_alert_obj(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<ThreatCategoryId> {
+    let reg = ThreatCategoryRegistry::global();
+    if let Some(arr) = obj.get("threats").and_then(|v| v.as_array()) {
+        for item in arr {
+            let candidate = if let Some(s) = item.as_str() {
+                Some(s)
+            } else if let Some(o) = item.as_object() {
+                o.get("threat_type")
+                    .or_else(|| o.get("type"))
+                    .or_else(|| o.get("category"))
+                    .or_else(|| o.get("name"))
+                    .and_then(|v| v.as_str())
+            } else {
+                None
+            };
+            if let Some(raw) = candidate {
+                let cat = reg.classify(Some(raw));
+                if cat.is_known() {
+                    return Some(cat);
+                }
+            }
+        }
+    }
+    for key in ["threat_category", "threat_type"] {
+        if let Some(raw) = obj.get(key).and_then(|v| v.as_str()) {
+            let cat = reg.classify(Some(raw));
+            if cat.is_known() {
+                return Some(cat);
+            }
+        }
+    }
+    None
+}
+
         let alert_type = obj
             .get("alert_type")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let threat_category = extract_threat_category_from_alert_obj(obj);
         let title = obj
             .get("location_title")
             .or_else(|| obj.get("location_oblast"))
@@ -737,6 +776,7 @@ fn parse_alerts_array(
         if replace {
             let changed_copy = changed_at.clone();
             let alert_type_copy = alert_type.clone();
+            let threat_cat_copy = threat_category;
             let is_full_oblast = level == AdminLevel::Oblast && state.is_active_threat();
             let kat_copy = katottg.clone();
             records.insert(
@@ -748,7 +788,7 @@ fn parse_alerts_array(
                     state,
                     changed_at,
                     alert_type,
-                    threat_category: None,
+                    threat_category,
                     raw_name: title,
                 },
             );
@@ -765,6 +805,9 @@ fn parse_alerts_array(
                                 rec.state = state;
                                 rec.changed_at = changed_copy.clone();
                                 rec.alert_type = alert_type_copy.clone();
+                                if rec.threat_category.is_none() {
+                                    rec.threat_category = threat_cat_copy;
+                                }
                             }
                         }
                     }
@@ -942,6 +985,7 @@ pub fn parse_alerts_in_ua_v2_payload(
 
 #[derive(Default)]
 struct AlertsInUaCache {
+    active_endpoint: Option<String>,
     last_modified: Option<String>,
     cached_response: Option<ProviderResponse>,
     request_times: VecDeque<Instant>,
@@ -1016,7 +1060,7 @@ impl AlertProvider for AlertsInUaProvider {
         }
 
         let now = Instant::now();
-        let if_modified_since = {
+        let (if_modified_since, target_endpoint) = {
             let mut cache = self.cache.lock().map_err(|_| ProviderError::Network {
                 message: "cache lock poisoned".to_string(),
             })?;
@@ -1064,15 +1108,33 @@ impl AlertProvider for AlertsInUaProvider {
             }
 
             cache.request_times.push_back(now);
-            cache.last_modified.clone()
+            let ep = cache
+                .active_endpoint
+                .clone()
+                .unwrap_or_else(|| self.endpoint.clone());
+            (cache.last_modified.clone(), ep)
         };
 
-        let result = self.transport.get(
-            &self.endpoint,
+        let mut used_endpoint = target_endpoint.clone();
+        let mut result = self.transport.get(
+            &target_endpoint,
             &self.token,
             if_modified_since.as_deref(),
             options,
         );
+        if matches!(
+            result,
+            Err(ProviderError::HttpStatus { status_code: 404, .. })
+        ) && target_endpoint == ALERTS_V2_ACTIVE_PATH
+        {
+            used_endpoint = ALERTS_V1_ACTIVE_PATH.to_string();
+            result = self.transport.get(
+                &used_endpoint,
+                &self.token,
+                if_modified_since.as_deref(),
+                options,
+            );
+        }
 
         match result {
             Ok(HttpFetchOutcome::NotModified { last_modified, latency_ms }) => {
@@ -1106,6 +1168,7 @@ impl AlertProvider for AlertsInUaProvider {
                 let mut cache = self.cache.lock().map_err(|_| ProviderError::Network {
                     message: "cache lock poisoned".to_string(),
                 })?;
+                cache.active_endpoint = Some(used_endpoint);
                 cache.last_modified = last_modified;
                 cache.cached_response = Some(resp.clone());
                 Ok(resp)
@@ -1339,5 +1402,53 @@ mod tests {
         let masked = mask_token("abcdef123456xyz");
         assert_eq!(masked, "abc…xyz");
         assert!(!masked.contains("123456"));
+    }
+
+    #[test]
+    fn test_alerts_in_ua_parses_threats_array_without_guessing() {
+        let uid_map = Arc::new(AlertsInUaUidMap::load_default());
+        let json = r#"{
+            "alerts": [
+                {"location_uid": 22, "location_type": "oblast", "level": "red", "alert_type": "air_raid", "threats": [{"type": "Shahed-136"}], "started_at": "2026-12-28T00:10:00Z"},
+                {"location_uid": 10, "location_type": "oblast", "level": "red", "alert_type": "air_raid", "started_at": "2026-12-28T00:20:00Z"}
+            ]
+        }"#;
+        let resp = parse_alerts_in_ua_v2_payload(
+            json,
+            &uid_map,
+            AlertsInUaProvider::new("tok").source_info(),
+            12,
+            FetchOptions::default(),
+        )
+        .expect("parse v2 with threats");
+        assert_eq!(
+            resp.record_for_widget_id("kharkiv").unwrap().threat_category,
+            Some(ThreatCategoryId::Shahed)
+        );
+        assert_eq!(
+            resp.record_for_widget_id("zhytomyr").unwrap().threat_category,
+            None
+        );
+    }
+
+    #[test]
+    fn test_alerts_in_ua_404_falls_back_from_v2_to_v1() {
+        let uid_map = Arc::new(AlertsInUaUidMap::load_default());
+        let body = r#"{"alerts":[{"location_uid":22,"location_type":"oblast","level":"red","alert_type":"air_raid"}]}"#;
+        let tr = Arc::new(MockAlertsTransport::new(vec![
+            Err(ProviderError::HttpStatus {
+                status_code: 404,
+                message: "Not found".to_string(),
+            }),
+            Ok(HttpFetchOutcome::Ok {
+                body: body.to_string(),
+                last_modified: None,
+                latency_ms: 21,
+            }),
+        ]));
+        let p = AlertsInUaProvider::with_transport("tok_v1", uid_map, tr.clone(), Duration::ZERO, 8);
+        let r = p.fetch_default().expect("fallback v2 -> v1");
+        assert_eq!(r.state_for_widget_id("kharkiv"), TerritoryAlertState::Alert);
+        assert_eq!(tr.calls(), 2);
     }
 }

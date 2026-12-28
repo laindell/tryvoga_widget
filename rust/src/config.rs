@@ -20,6 +20,7 @@ const VALID_LANGUAGES: &[&str] = &["uk", "en"];
 const VALID_PROVIDERS: &[&str] = &["ubilling", "alerts_in_ua", "neptun"];
 const VALID_SELECTION_MODES: &[&str] = &["auto", "manual"];
 const VALID_FALLBACK_PROVIDERS: &[&str] = &["ubilling", "alerts_in_ua", "neptun", "none"];
+const VALID_THREAT_SOURCES: &[&str] = &["kpszsu", "war_monitor", "radar_raketaa", "all", "off"];
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 
 static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -112,6 +113,9 @@ fn default_selection_mode() -> String {
 fn default_fallback_provider() -> String {
     "ubilling".to_string()
 }
+fn default_threat_source() -> String {
+    "kpszsu".to_string()
+}
 
 pub fn min_poll_interval_for_provider(provider: &str) -> u32 {
     match provider.trim().to_ascii_lowercase().as_str() {
@@ -166,6 +170,8 @@ pub struct WidgetConfig {
     pub notify_source_error: bool,
     #[serde(default)]
     pub compact_mode: bool,
+    #[serde(default = "default_threat_source")]
+    pub threat_source: String,
 }
 
 impl Default for WidgetConfig {
@@ -193,6 +199,7 @@ impl Default for WidgetConfig {
             notify_status_change: true,
             notify_source_error: true,
             compact_mode: false,
+            threat_source: default_threat_source(),
         }
     }
 }
@@ -247,6 +254,9 @@ impl WidgetConfig {
         }
         let min_poll = min_poll_interval_for_provider(&self.provider);
         self.poll_interval_sec = self.poll_interval_sec.clamp(min_poll, 300);
+        if !VALID_THREAT_SOURCES.contains(&self.threat_source.as_str()) {
+            self.threat_source = default_threat_source();
+        }
         self.alerts_in_ua_token = self.alerts_in_ua_token.trim().to_string();
     }
 
@@ -256,7 +266,10 @@ impl WidgetConfig {
     }
 
     pub fn set_alerts_in_ua_token(&mut self, plaintext: &str) {
-        let trimmed = plaintext.trim();
+        let trimmed = plaintext
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'' || c == '\r' || c == '\n')
+            .trim();
         if trimmed.is_empty() {
             self.alerts_in_ua_token.clear();
             return;

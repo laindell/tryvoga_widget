@@ -16,6 +16,7 @@ mod sqlite;
 mod taskbar;
 mod theme_sync;
 mod threat_categories;
+mod threat_feed;
 mod ubilling_provider;
 mod ui_pill;
 mod ui_popup;
@@ -35,20 +36,20 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_SHIFT,
+    GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, KillTimer,
     LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
     ShowWindow, TrackPopupMenuEx, TranslateMessage, CW_USEDEFAULT, HICON,
-    IDC_ARROW, IDC_HAND, IDC_SIZEALL, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE,
     SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
     WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
@@ -71,6 +72,7 @@ use event_feed::EventFeed;
 use map_renderer::{hit_test_multilevel, MapProjection};
 use regions::{region_by_id, sorted_regions_for_ui_lang};
 use threat_categories::{ThreatCategoryId, ThreatCategoryRegistry};
+use threat_feed::{ThreatFeedFetchResult, ThreatFeedSource};
 use taskbar::{
     apply_no_activate_style, compute_popup_geometry, compute_taskbar_layout, enable_per_monitor_dpi,
     ensure_topmost, get_pill_sample_point_phys, is_fullscreen_app_active, TaskbarLayout,
@@ -87,6 +89,7 @@ const WM_ALERTS_READY: u32 = WM_APP + 1;
 const WM_GEO_READY: u32 = WM_APP + 2;
 const WM_TRAY_ICON: u32 = WM_APP + 3;
 const WM_PROBE_READY: u32 = WM_APP + 4;
+const WM_THREATS_READY: u32 = WM_APP + 5;
 
 const TIMER_POLL: usize = 1;
 const TIMER_MAINTAIN: usize = 2;
@@ -118,6 +121,8 @@ const MENU_FALLBACK_UBILLING: usize = 156;
 const MENU_FALLBACK_NEPTUN: usize = 157;
 const MENU_FALLBACK_AIU: usize = 158;
 const MENU_FALLBACK_NONE: usize = 159;
+const MENU_TOKEN_GET: usize = 160;
+const MENU_THREAT_BASE: usize = 170;
 const MENU_REGION_BASE: usize = 1000;
 const MENU_SOURCE_BASE: usize = 2000;
 const MENU_FEED_OBLAST_ALL: usize = 3000;
@@ -128,6 +133,7 @@ const MENU_FEED_CAT_BASE: usize = 3101;
 static FETCH_BUSY: AtomicBool = AtomicBool::new(false);
 static GEO_BUSY: AtomicBool = AtomicBool::new(false);
 static PROBE_BUSY: AtomicBool = AtomicBool::new(false);
+static THREAT_BUSY: AtomicBool = AtomicBool::new(false);
 
 struct AppState {
     d2d: D2dContext,
@@ -145,6 +151,7 @@ struct AppState {
     last_popup_close: Instant,
     rate_limit_until: Option<Instant>,
     menu_open: bool,
+    pill_hidden: bool,
     pill_hovered: bool,
     pill_dragging: bool,
     pill_drag_start_pos: i32,
@@ -158,6 +165,9 @@ struct AppState {
     geo_tx: mpsc::Sender<GeoResult>,
     probe_rx: mpsc::Receiver<Vec<ProviderProbeStatus>>,
     probe_tx: mpsc::Sender<Vec<ProviderProbeStatus>>,
+    threat_rx: mpsc::Receiver<ThreatFeedFetchResult>,
+    threat_tx: mpsc::Sender<ThreatFeedFetchResult>,
+    last_threat_fetch: Option<Instant>,
     tray_icon: HICON,
     tray_level: Option<AlertLevel>,
 }
@@ -376,6 +386,27 @@ fn trigger_fetch(app: &AppState) {
     });
 }
 
+fn trigger_threat_fetch(app: &mut AppState) {
+    if !app.cfg.show_info_feed || app.cfg.threat_source == "off" {
+        return;
+    }
+    if THREAT_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    app.last_threat_fetch = Some(Instant::now());
+    let tx = app.threat_tx.clone();
+    let hwnd_raw = app.pill_hwnd.0 as isize;
+    let src = ThreatFeedSource::from_key(&app.cfg.threat_source);
+    thread::spawn(move || {
+        let res = threat_feed::fetch_threat_feed(src, 8_000);
+        let _ = tx.send(res);
+        THREAT_BUSY.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_THREATS_READY, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
 fn trigger_geo(app: &mut AppState) {
     if GEO_BUSY.swap(true, Ordering::SeqCst) {
         return;
@@ -548,6 +579,16 @@ fn open_popup_dropdown(app: &mut AppState, kind: PopupDropdownKind, anchor: wind
                 });
             }
         }
+        PopupDropdownKind::ThreatSource => {
+            let cur = ThreatFeedSource::from_key(&app.cfg.threat_source);
+            for (idx, &src) in ThreatFeedSource::ALL.iter().enumerate() {
+                items.push(DropdownItem {
+                    label: src.display_label(en).to_string(),
+                    checked: cur == src,
+                    action_id: MENU_THREAT_BASE + idx,
+                });
+            }
+        }
     }
     let selected_pos = items.iter().position(|it| it.checked).unwrap_or(0);
     let max_vis = PopupDropdown::MAX_VISIBLE;
@@ -566,6 +607,39 @@ fn open_popup_dropdown(app: &mut AppState, kind: PopupDropdownKind, anchor: wind
     render_popup(app);
 }
 
+fn commit_token_draft(app: &mut AppState) {
+    let cleaned = app
+        .popup
+        .token_draft
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '\r' || c == '\n')
+        .trim()
+        .to_string();
+    app.popup.token_editing = false;
+    app.popup.token_draft.clear();
+    if !cleaned.is_empty() {
+        app.cfg.set_alerts_in_ua_token(&cleaned);
+        app.cfg.save();
+        app.rate_limit_until = None;
+        trigger_fetch(app);
+        trigger_probe(app);
+    }
+}
+
+fn append_clipboard_to_token_draft(draft: &mut String) {
+    if let Some(raw) = read_clipboard_text() {
+        let cleaned = raw
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'' || c == '\r' || c == '\n')
+            .trim();
+        for ch in cleaned.chars() {
+            if !ch.is_control() && !ch.is_whitespace() && draft.chars().count() < 256 {
+                draft.push(ch);
+            }
+        }
+    }
+}
+
 fn apply_action_menu(app: &mut AppState, cmd: usize) {
     match cmd {
         MENU_COLLAPSE => {
@@ -574,7 +648,10 @@ fn apply_action_menu(app: &mut AppState, cmd: usize) {
             app.layout = compute_taskbar_layout(app.cfg.offset_x, app.cfg.collapsed);
             render_all(app);
         }
-        MENU_REFRESH => trigger_fetch(app),
+        MENU_REFRESH => {
+            trigger_fetch(app);
+            trigger_threat_fetch(app);
+        }
         MENU_GEO => {
             app.cfg.auto_geo = true;
             app.cfg.save();
@@ -626,12 +703,27 @@ fn apply_action_menu(app: &mut AppState, cmd: usize) {
             trigger_fetch(app);
             render_all(app);
         }
+        MENU_TOKEN_GET => {
+            let op = to_wide_null("open");
+            let url = to_wide_null("https://alerts.in.ua/api-request");
+            unsafe {
+                let _ = ShellExecuteW(
+                    HWND::default(),
+                    PCWSTR(op.as_ptr()),
+                    PCWSTR(url.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOW,
+                );
+            }
+        }
         MENU_TOKEN_PASTE => {
             if let Some(tok) = read_clipboard_text() {
                 app.cfg.set_alerts_in_ua_token(&tok);
                 app.cfg.save();
                 app.rate_limit_until = None;
                 trigger_fetch(app);
+                trigger_probe(app);
                 render_all(app);
             }
         }
@@ -685,6 +777,18 @@ fn apply_action_menu(app: &mut AppState, cmd: usize) {
             app.cfg.save();
             trigger_fetch(app);
             render_all(app);
+        }
+        c if (MENU_THREAT_BASE..MENU_THREAT_BASE + ThreatFeedSource::ALL.len()).contains(&c) => {
+            let idx = c - MENU_THREAT_BASE;
+            if let Some(&src) = ThreatFeedSource::ALL.get(idx) {
+                app.cfg.threat_source = src.key().to_string();
+                app.cfg.save();
+                app.last_threat_fetch = None;
+                if src != ThreatFeedSource::Off {
+                    trigger_threat_fetch(app);
+                }
+                render_popup(app);
+            }
         }
         MENU_QUIT => {}
         c if c == MENU_FEED_OBLAST_ALL => {
@@ -1192,6 +1296,28 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             });
             LRESULT(0)
         }
+        WM_THREATS_READY => {
+            with_app(|a| {
+                let mut inserted = 0usize;
+                while let Ok(res) = a.threat_rx.try_recv() {
+                    if let Some(ref err) = res.error {
+                        log_warn(&format!("Threat feed fetch error: {err}"));
+                    }
+                    for ev in res.events {
+                        if let Ok(event_feed::IngestOutcome::Inserted(_)) = a.feed.ingest(ev) {
+                            inserted += 1;
+                        }
+                    }
+                }
+                if inserted > 0 {
+                    log_info(&format!("Threat feed ingested {inserted} new event(s)"));
+                }
+                if a.popup.visible {
+                    render_popup(a);
+                }
+            });
+            LRESULT(0)
+        }
         WM_GEO_READY => {
             with_app(|a| {
                 while let Ok(res) = a.geo_rx.try_recv() {
@@ -1229,11 +1355,27 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         if !cooling_down {
                             trigger_fetch(a);
                         }
+                        let should_poll_threats = a
+                            .last_threat_fetch
+                            .map(|t| t.elapsed() >= Duration::from_secs(30))
+                            .unwrap_or(true);
+                        if should_poll_threats {
+                            trigger_threat_fetch(a);
+                        }
                     });
                 }
                 TIMER_TOPMOST => {
                     with_app(|a| {
-                        if !a.menu_open {
+                        if a.pill_hidden {
+                            let hide = !a.popup.visible && is_fullscreen_app_active(&[a.pill_hwnd, a.popup_hwnd]);
+                            if !hide {
+                                a.pill_hidden = false;
+                                unsafe {
+                                    let _ = ShowWindow(a.pill_hwnd, SW_SHOWNOACTIVATE);
+                                }
+                                ensure_topmost(a.pill_hwnd);
+                            }
+                        } else if !a.menu_open {
                             ensure_topmost(a.pill_hwnd);
                         }
                     });
@@ -1242,10 +1384,20 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     with_app(|a| {
                         let hide = !a.popup.visible && is_fullscreen_app_active(&[a.pill_hwnd, a.popup_hwnd]);
                         if hide {
-                            let _ = ShowWindow(a.pill_hwnd, SW_HIDE);
+                            if !a.pill_hidden {
+                                a.pill_hidden = true;
+                                unsafe {
+                                    let _ = ShowWindow(a.pill_hwnd, SW_HIDE);
+                                }
+                            }
                             return;
                         }
-                        let _ = ShowWindow(a.pill_hwnd, SW_SHOWNOACTIVATE);
+                        if a.pill_hidden {
+                            a.pill_hidden = false;
+                            unsafe {
+                                let _ = ShowWindow(a.pill_hwnd, SW_SHOWNOACTIVATE);
+                            }
+                        }
                         let new_layout = compute_taskbar_layout(a.cfg.offset_x, a.cfg.collapsed);
                         if new_layout.pill_log != a.layout.pill_log || new_layout.edge != a.layout.edge || (new_layout.dpr - a.layout.dpr).abs() > 0.01 {
                             a.layout = new_layout;
@@ -1389,6 +1541,51 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u32;
+            let ctrl_down = unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+            let handled_token = with_app(|a| {
+                if a.popup.token_editing {
+                    match vk {
+                        0x1B /* VK_ESCAPE */ => {
+                            a.popup.token_editing = false;
+                            a.popup.token_draft.clear();
+                            render_popup(a);
+                        }
+                        0x0D /* VK_RETURN */ => {
+                            commit_token_draft(a);
+                            render_all(a);
+                        }
+                        0x08 /* VK_BACK */ => {
+                            if ctrl_down {
+                                a.popup.token_draft.clear();
+                            } else {
+                                a.popup.token_draft.pop();
+                            }
+                            render_popup(a);
+                        }
+                        0x2E /* VK_DELETE */ => {
+                            a.popup.token_draft.clear();
+                            render_popup(a);
+                        }
+                        0x56 /* 'V' */ if ctrl_down => {
+                            append_clipboard_to_token_draft(&mut a.popup.token_draft);
+                            render_popup(a);
+                        }
+                        _ => {}
+                    }
+                    return true;
+                }
+                if a.popup.active_tab == PopupTab::Settings && ctrl_down && vk == 0x56 /* 'V' */ {
+                    a.popup.token_editing = true;
+                    append_clipboard_to_token_draft(&mut a.popup.token_draft);
+                    render_popup(a);
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+            if handled_token {
+                return LRESULT(0);
+            }
             if vk == 0x1B /* VK_ESCAPE */ {
                 let closed_dd = with_app(|a| {
                     if a.popup.dropdown.take().is_some() {
@@ -1419,6 +1616,22 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     _ => {}
                 });
             }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            with_app(|a| {
+                if a.popup.token_editing {
+                    if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                        if !ch.is_control()
+                            && !ch.is_whitespace()
+                            && a.popup.token_draft.chars().count() < 256
+                        {
+                            a.popup.token_draft.push(ch);
+                            render_popup(a);
+                        }
+                    }
+                }
+            });
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -1520,9 +1733,16 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     a.popup.hover_neighbor = None;
                     had
                 };
-                let want_hand = (new_hit != PopupHit::None && new_hit != PopupHit::Map)
-                    || a.popup.map_interaction.hovered_id.is_some();
-                if let Ok(cur) = LoadCursorW(None, if want_hand { IDC_HAND } else { IDC_ARROW }) {
+                let cur_id = if new_hit == PopupHit::TokenInput {
+                    IDC_IBEAM
+                } else if (new_hit != PopupHit::None && new_hit != PopupHit::Map)
+                    || a.popup.map_interaction.hovered_id.is_some()
+                {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
+                if let Ok(cur) = LoadCursorW(None, cur_id) {
                     let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(cur);
                 }
                 if hit_changed || map_changed {
@@ -1552,6 +1772,12 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     return ClickOut::None;
                 }
                 let hit = lay.hit_test(x, y, a.popup.active_tab, a.popup.show_zoom_reset());
+                if a.popup.token_editing
+                    && !matches!(hit, PopupHit::TokenInput | PopupHit::TokenPaste | PopupHit::TokenClear)
+                {
+                    a.popup.token_editing = false;
+                    render_popup(a);
+                }
                 match hit {
                     PopupHit::Close => ClickOut::Close,
                     PopupHit::FeedToggle => {
@@ -1633,9 +1859,33 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                         render_popup(a);
                         ClickOut::None
                     }
-                    PopupHit::TokenPaste => { apply_action_menu(a, MENU_TOKEN_PASTE); ClickOut::None }
-                    PopupHit::TokenClear => { apply_action_menu(a, MENU_TOKEN_CLEAR); ClickOut::None }
+                    PopupHit::TokenInput => {
+                        a.popup.token_editing = true;
+                        a.popup.dropdown = None;
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::TokenGet => { apply_action_menu(a, MENU_TOKEN_GET); ClickOut::None }
+                    PopupHit::TokenPaste => {
+                        if a.popup.token_editing && !a.popup.token_draft.is_empty() {
+                            commit_token_draft(a);
+                            render_all(a);
+                        } else {
+                            apply_action_menu(a, MENU_TOKEN_PASTE);
+                        }
+                        ClickOut::None
+                    }
+                    PopupHit::TokenClear => {
+                        a.popup.token_editing = false;
+                        a.popup.token_draft.clear();
+                        apply_action_menu(a, MENU_TOKEN_CLEAR);
+                        ClickOut::None
+                    }
                     PopupHit::TestConnection => { trigger_probe(a); ClickOut::None }
+                    PopupHit::ThreatSourceCombo => {
+                        open_popup_dropdown(a, PopupDropdownKind::ThreatSource, lay.threat_source_combo);
+                        ClickOut::None
+                    }
                     PopupHit::AutoGeo => {
                         a.cfg.auto_geo = !a.cfg.auto_geo;
                         a.cfg.save();
@@ -1647,7 +1897,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                         }
                         ClickOut::None
                     }
-                    PopupHit::Refresh => { trigger_fetch(a); ClickOut::None }
+                    PopupHit::Refresh => { trigger_fetch(a); trigger_threat_fetch(a); ClickOut::None }
                     PopupHit::ThemeAuto => { a.cfg.popup_theme = "auto".into(); a.cfg.save(); render_all(a); ClickOut::None }
                     PopupHit::ThemeTransparent => { a.cfg.popup_theme = "transparent".into(); a.cfg.save(); render_all(a); ClickOut::None }
                     PopupHit::ThemeDark => { a.cfg.popup_theme = "dark".into(); a.cfg.save(); render_all(a); ClickOut::None }
@@ -1670,6 +1920,9 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     PopupHit::ChkInfoFeed => {
                         a.cfg.show_info_feed = !a.cfg.show_info_feed;
                         a.cfg.save();
+                        if a.cfg.show_info_feed {
+                            trigger_threat_fetch(a);
+                        }
                         render_popup(a);
                         ClickOut::None
                     }
@@ -1899,6 +2152,7 @@ fn main() {
         let (alert_tx, alert_rx) = mpsc::channel();
         let (geo_tx, geo_rx) = mpsc::channel();
         let (probe_tx, probe_rx) = mpsc::channel();
+        let (threat_tx, threat_rx) = mpsc::channel();
 
         let feed = match EventFeed::open(&config::get_events_db_path()) {
             Ok(f) => {
@@ -1927,6 +2181,7 @@ fn main() {
             last_popup_close: Instant::now() - Duration::from_secs(1),
             rate_limit_until: None,
             menu_open: false,
+            pill_hidden: false,
             pill_hovered: false,
             pill_dragging: false,
             pill_drag_start_pos: 0,
@@ -1940,6 +2195,9 @@ fn main() {
             geo_tx,
             probe_rx,
             probe_tx,
+            threat_rx,
+            threat_tx,
+            last_threat_fetch: None,
             tray_icon: HICON::default(),
             tray_level: None,
         };
@@ -1953,9 +2211,10 @@ fn main() {
         let _ = SetTimer(pill_hwnd, TIMER_POLL, poll_ms, None);
         let _ = SetTimer(pill_hwnd, TIMER_MAINTAIN, 1500, None);
         let _ = SetTimer(pill_hwnd, TIMER_THEME, 4000, None);
-        let _ = SetTimer(pill_hwnd, TIMER_TOPMOST, 500, None);
+        let _ = SetTimer(pill_hwnd, TIMER_TOPMOST, 200, None);
 
         trigger_fetch(&state);
+        trigger_threat_fetch(&mut state);
         if cfg.auto_geo {
             trigger_geo(&mut state);
         }

@@ -1963,58 +1963,72 @@ pub fn draw_map_overlays(
         }
     }
 
-    // 2. Confirmed administrative territory event markers
+    // 2. Confirmed administrative territory event markers (offset up to 2 icons per territory)
+    let mut by_tid_groups: HashMap<&str, Vec<&MapOverlayItem>> = HashMap::new();
     for item in items {
-        let Some(feat) = data.feature_by_id(&item.territory_id) else {
+        by_tid_groups
+            .entry(item.territory_id.as_str())
+            .or_default()
+            .push(item);
+    }
+    for (tid, group) in by_tid_groups {
+        let Some(feat) = data.feature_by_id(tid) else {
             continue;
         };
         let (cx, cy) = proj.project(feat.centroid.0, feat.centroid.1);
-        if cx < rect.left - 16.0 || cx > rect.right + 16.0 || cy < rect.top - 16.0 || cy > rect.bottom + 16.0 {
+        if cx < rect.left - 24.0 || cx > rect.right + 24.0 || cy < rect.top - 24.0 || cy > rect.bottom + 24.0 {
             continue;
         }
-        // Keep confirmed threat/interception markers centered inside their territory polygon
-        let mx = cx;
-        let my = cy - 6.0;
+        let count = group.len().min(2);
+        for (idx, item) in group.into_iter().take(2).enumerate() {
+            let x_off = if count == 2 {
+                if idx == 0 { -12.0 } else { 12.0 }
+            } else {
+                0.0
+            };
+            let mx = cx + x_off;
+            let my = cy - 6.0;
 
-        if item.intercepted_recent {
-            let x_col = if light_mode { Rgba::hex(0x111827, 1.0) } else { Rgba::hex(0xffffff, 1.0) };
-            let bg = if light_mode { Rgba::u8(255, 255, 255, 220) } else { Rgba::u8(20, 22, 26, 220) };
-            let br = d2d.brush(bg);
-            unsafe {
-                d2d.dc_rt.FillEllipse(&D2D1_ELLIPSE { point: pt(mx, my), radiusX: 8.5, radiusY: 8.5 }, &br);
+            if item.intercepted_recent {
+                let x_col = if light_mode { Rgba::hex(0x111827, 1.0) } else { Rgba::hex(0xffffff, 1.0) };
+                let bg = if light_mode { Rgba::u8(255, 255, 255, 220) } else { Rgba::u8(20, 22, 26, 220) };
+                let br = d2d.brush(bg);
+                unsafe {
+                    d2d.dc_rt.FillEllipse(&D2D1_ELLIPSE { point: pt(mx, my), radiusX: 8.5, radiusY: 8.5 }, &br);
+                }
+                d2d.draw_interception_cross(mx, my, 12.0, x_col, 2.0);
+                continue;
             }
-            d2d.draw_interception_cross(mx, my, 12.0, x_col, 2.0);
-            continue;
-        }
 
-        if item.category.is_known() {
-            let spec = reg.get(item.category);
-            let col = if light_mode { Rgba::hex(0x111827, 1.0) } else { Rgba::hex(0xffffff, 1.0) };
-            let bg = if light_mode { Rgba::u8(255, 255, 255, 210) } else { Rgba::u8(18, 20, 26, 210) };
-            let bd = spec.colors.fg(light_mode);
-            let br_bg = d2d.brush(bg);
-            let br_bd = d2d.brush(bd);
-            unsafe {
-                let el = D2D1_ELLIPSE { point: pt(mx, my), radiusX: 9.0, radiusY: 9.0 };
-                d2d.dc_rt.FillEllipse(&el, &br_bg);
-                d2d.dc_rt.DrawEllipse(&el, &br_bd, 1.2, Some(&d2d.round_stroke));
+            if item.category.is_known() {
+                let spec = reg.get(item.category);
+                let col = if light_mode { Rgba::hex(0x111827, 1.0) } else { Rgba::hex(0xffffff, 1.0) };
+                let bg = if light_mode { Rgba::u8(255, 255, 255, 210) } else { Rgba::u8(18, 20, 26, 210) };
+                let bd = spec.colors.fg(light_mode);
+                let br_bg = d2d.brush(bg);
+                let br_bd = d2d.brush(bd);
+                unsafe {
+                    let el = D2D1_ELLIPSE { point: pt(mx, my), radiusX: 9.0, radiusY: 9.0 };
+                    d2d.dc_rt.FillEllipse(&el, &br_bg);
+                    d2d.dc_rt.DrawEllipse(&el, &br_bd, 1.2, Some(&d2d.round_stroke));
+                }
+                d2d.draw_threat_icon(spec.icon, mx, my, 12.5, col, 1.2);
             }
-            d2d.draw_threat_icon(spec.icon, mx, my, 12.5, col, 1.2);
-        }
 
-        if !item.age_label.is_empty() {
-            let pw = (item.age_label.chars().count() as f32 * 5.0 + 8.0).max(26.0);
-            let pr = rectf(mx - pw * 0.5, my + 8.0, pw, 12.0);
-            d2d.fill_rr(pr, 3.0, if light_mode { Rgba::u8(255, 255, 255, 224) } else { Rgba::u8(15, 17, 22, 224) });
-            d2d.draw_text(&item.age_label, &tf_pill, pr, if light_mode { Rgba::hex(0x111827, 1.0) } else { Rgba::hex(0xe5e7eb, 1.0) });
-        }
+            if !item.age_label.is_empty() {
+                let pw = (item.age_label.chars().count() as f32 * 5.0 + 8.0).max(26.0);
+                let pr = rectf(mx - pw * 0.5, my + 8.0, pw, 12.0);
+                d2d.fill_rr(pr, 3.0, if light_mode { Rgba::u8(255, 255, 255, 224) } else { Rgba::u8(15, 17, 22, 224) });
+                d2d.draw_text(&item.age_label, &tf_pill, pr, if light_mode { Rgba::hex(0x111827, 1.0) } else { Rgba::hex(0xe5e7eb, 1.0) });
+            }
 
-        if item.unread_count > 0 {
-            let badge = format!("+{}", item.unread_count.min(99));
-            let bw = (badge.chars().count() as f32 * 5.0 + 6.0).max(16.0);
-            let br = rectf(mx + 6.0, my - 13.0, bw, 12.0);
-            d2d.fill_rr(br, 6.0, if light_mode { Rgba::hex(0x111827, 1.0) } else { Rgba::hex(0xffffff, 1.0) });
-            d2d.draw_text(&badge, &tf_pill, br, if light_mode { Rgba::hex(0xffffff, 1.0) } else { Rgba::hex(0x111827, 1.0) });
+            if item.unread_count > 1 {
+                let badge = format!("+{}", item.unread_count.min(99));
+                let bw = (badge.chars().count() as f32 * 5.0 + 6.0).max(16.0);
+                let br = rectf(mx + 6.0, my - 13.0, bw, 12.0);
+                d2d.fill_rr(br, 6.0, if light_mode { Rgba::hex(0x111827, 1.0) } else { Rgba::hex(0xffffff, 1.0) });
+                d2d.draw_text(&badge, &tf_pill, br, if light_mode { Rgba::hex(0xffffff, 1.0) } else { Rgba::hex(0x111827, 1.0) });
+            }
         }
     }
 

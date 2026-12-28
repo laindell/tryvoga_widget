@@ -84,6 +84,66 @@ impl SimpleDateTime {
         let days = era * 146097 + doe as i64 - 719468;
         days * 86400 + self.hour as i64 * 3600 + self.minute as i64 * 60 + self.second as i64
     }
+
+    /// Convert Unix epoch seconds back to civil date/time (inverse Howard Hinnant algorithm).
+    pub fn from_epoch_seconds(epoch: i64) -> Self {
+        let days = epoch.div_euclid(86400);
+        let sod = epoch.rem_euclid(86400);
+        let z = days + 719468;
+        let era = if z >= 0 { z } else { z - 146096 } / 146097;
+        let doe = (z - era * 146097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+        Self {
+            year,
+            month: m,
+            day: d,
+            hour: (sod / 3600) as u32,
+            minute: ((sod % 3600) / 60) as u32,
+            second: (sod % 60) as u32,
+        }
+    }
+}
+
+pub fn local_utc_offset_seconds() -> i64 {
+    SimpleDateTime::now_local().to_epoch_seconds() - SimpleDateTime::now_utc().to_epoch_seconds()
+}
+
+pub fn parse_iso_to_local(raw: &str, local_utc_offset_sec: i64) -> Option<SimpleDateTime> {
+    let dt = parse_changed_timestamp(raw)?;
+    let s = raw.trim();
+    if s.len() <= 19 {
+        return Some(dt);
+    }
+    let tail = &s[19..];
+    if tail.starts_with('Z') || tail.starts_with('z') {
+        return Some(SimpleDateTime::from_epoch_seconds(
+            dt.to_epoch_seconds() + local_utc_offset_sec,
+        ));
+    }
+    let sign = if tail.starts_with('+') {
+        1i64
+    } else if tail.starts_with('-') {
+        -1i64
+    } else {
+        return Some(dt);
+    };
+    let rest = &tail[1..];
+    let hh: i64 = rest.get(0..2)?.parse().ok()?;
+    let mm: i64 = if rest.get(2..3) == Some(":") {
+        rest.get(3..5)?.parse().ok()?
+    } else {
+        rest.get(2..4).and_then(|v| v.parse().ok()).unwrap_or(0)
+    };
+    let src_off = sign * (hh * 3600 + mm * 60);
+    Some(SimpleDateTime::from_epoch_seconds(
+        dt.to_epoch_seconds() + local_utc_offset_sec - src_off,
+    ))
 }
 
 pub fn parse_changed_timestamp(raw: &str) -> Option<SimpleDateTime> {

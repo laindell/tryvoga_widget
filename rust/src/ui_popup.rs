@@ -76,9 +76,12 @@ pub enum PopupHit {
     FallbackCombo,
     PollDec,
     PollInc,
+    TokenInput,
+    TokenGet,
     TokenPaste,
     TokenClear,
     TestConnection,
+    ThreatSourceCombo,
     AutoGeo,
     Refresh,
     ThemeAuto,
@@ -109,6 +112,7 @@ pub enum PopupDropdownKind {
     Fallback,
     FeedOblast,
     FeedCategory,
+    ThreatSource,
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +243,7 @@ pub struct PopupLayout {
     pub poll_lbl: D2D_RECT_F,
     pub poll_inc: D2D_RECT_F,
     pub token_lbl: D2D_RECT_F,
+    pub token_get: D2D_RECT_F,
     pub token_paste: D2D_RECT_F,
     pub token_clear: D2D_RECT_F,
     pub test_conn: D2D_RECT_F,
@@ -252,6 +257,7 @@ pub struct PopupLayout {
     pub chk_notify_status: D2D_RECT_F,
     pub chk_notify_error: D2D_RECT_F,
     pub chk_sound: D2D_RECT_F,
+    pub threat_source_combo: D2D_RECT_F,
 }
 
 impl PopupLayout {
@@ -340,15 +346,17 @@ impl PopupLayout {
         let mode_toggle = rectf(fallback_combo.left - 6.0 - mode_w, r2y, mode_w, bh);
         let source_combo = rectf(sx, r2y, (mode_toggle.left - 6.0 - sx).max(96.0), bh);
 
-        // Row 3: Alerts.in.ua Token + Connection test
+        // Row 3: Alerts.in.ua Token + Get key + Paste + Clear + Connection test
         let r3y = r2y + row_step;
-        let test_w = if compact { 96.0 } else { 114.0 };
+        let test_w = if compact { 92.0 } else { 108.0 };
         let test_conn = rectf(sx + sw - test_w, r3y, test_w, bh);
-        let clr_w = if compact { 60.0 } else { 70.0 };
-        let token_clear = rectf(test_conn.left - 6.0 - clr_w, r3y, clr_w, bh);
-        let pst_w = if compact { 72.0 } else { 84.0 };
-        let token_paste = rectf(token_clear.left - 6.0 - pst_w, r3y, pst_w, bh);
-        let token_lbl = rectf(sx, r3y, (token_paste.left - 8.0 - sx).max(90.0), bh);
+        let clr_w = if compact { 58.0 } else { 66.0 };
+        let token_clear = rectf(test_conn.left - 5.0 - clr_w, r3y, clr_w, bh);
+        let pst_w = if compact { 66.0 } else { 76.0 };
+        let token_paste = rectf(token_clear.left - 5.0 - pst_w, r3y, pst_w, bh);
+        let get_w = if compact { 68.0 } else { 78.0 };
+        let token_get = rectf(token_paste.left - 5.0 - get_w, r3y, get_w, bh);
+        let token_lbl = rectf(sx, r3y, (token_get.left - 8.0 - sx).max(86.0), bh);
 
         // Row 4: Provider health strip
         let r4y = r3y + row_step - 2.0;
@@ -372,6 +380,7 @@ impl PopupLayout {
         let chk_notify_status = rectf(c2x, chk_top + chk_row_h, col_w, chk_row_h);
         let chk_notify_error = rectf(c2x, chk_top + chk_row_h * 2.0, col_w, chk_row_h);
         let chk_sound = rectf(c2x, chk_top + chk_row_h * 3.0, col_w, chk_row_h);
+        let threat_source_combo = rectf(c2x, chk_top + chk_row_h * 4.0, col_w, bh.min(chk_row_h + 2.0));
 
         Self {
             w,
@@ -413,6 +422,7 @@ impl PopupLayout {
             poll_lbl,
             poll_inc,
             token_lbl,
+            token_get,
             token_paste,
             token_clear,
             test_conn,
@@ -426,6 +436,7 @@ impl PopupLayout {
             chk_notify_status,
             chk_notify_error,
             chk_sound,
+            threat_source_combo,
         }
     }
 
@@ -496,9 +507,12 @@ impl PopupLayout {
                 if contains(self.fallback_combo, x, y) { return PopupHit::FallbackCombo; }
                 if contains(self.poll_dec, x, y) { return PopupHit::PollDec; }
                 if contains(self.poll_inc, x, y) { return PopupHit::PollInc; }
+                if contains(self.token_lbl, x, y) { return PopupHit::TokenInput; }
+                if contains(self.token_get, x, y) { return PopupHit::TokenGet; }
                 if contains(self.token_paste, x, y) { return PopupHit::TokenPaste; }
                 if contains(self.token_clear, x, y) { return PopupHit::TokenClear; }
                 if contains(self.test_conn, x, y) { return PopupHit::TestConnection; }
+                if contains(self.threat_source_combo, x, y) { return PopupHit::ThreatSourceCombo; }
                 if contains(self.chk_district_ov, x, y) { return PopupHit::ChkDistrictOverview; }
                 if contains(self.chk_shelters, x, y) { return PopupHit::ChkShelters; }
                 if contains(self.chk_info_feed, x, y) { return PopupHit::ChkInfoFeed; }
@@ -518,6 +532,8 @@ pub struct PopupState {
     pub visible: bool,
     pub active_tab: PopupTab,
     pub dropdown: Option<PopupDropdown>,
+    pub token_editing: bool,
+    pub token_draft: String,
     pub feed_filter: EventFilter,
     pub feed_scroll: usize,
     pub visible_feed_ids: Vec<String>,
@@ -551,6 +567,8 @@ impl PopupState {
             visible: false,
             active_tab: PopupTab::Map,
             dropdown: None,
+            token_editing: false,
+            token_draft: String::new(),
             feed_filter: EventFilter::default(),
             feed_scroll: 0,
             visible_feed_ids: Vec::new(),
@@ -582,6 +600,8 @@ impl PopupState {
     pub fn toggle_tab(&mut self, tab: PopupTab) {
         self.active_tab = if self.active_tab == tab { PopupTab::Map } else { tab };
         self.dropdown = None;
+        self.token_editing = false;
+        self.token_draft.clear();
         self.hover_hit = PopupHit::None;
     }
 
@@ -638,6 +658,8 @@ impl PopupState {
         self.wash_key = None;
         self.wash_bgra = None;
         self.dropdown = None;
+        self.token_editing = false;
+        self.token_draft.clear();
         self.hover_hit = PopupHit::None;
         self.hover_region = None;
         self.hover_neighbor = None;
@@ -1006,7 +1028,7 @@ impl PopupState {
         match self.active_tab {
             PopupTab::Map => {
                 self.render_map_tab(
-                    d2d, &lay, &statuses, cfg, light, en, active_source_label, used_fallback, source_error_note, feed,
+                    d2d, &lay, &statuses, provider_resp, cfg, light, en, active_source_label, used_fallback, source_error_note, feed,
                 );
             }
             PopupTab::Feed => {
@@ -1213,6 +1235,7 @@ impl PopupState {
         d2d: &D2dContext,
         lay: &PopupLayout,
         statuses: &HashMap<String, TerritoryStatus>,
+        provider_resp: Option<&ProviderResponse>,
         cfg: &WidgetConfig,
         light: bool,
         en: bool,
@@ -1249,40 +1272,95 @@ impl PopupState {
         );
         self.active_lod = stats.active_level;
 
-        // Build overlays from EventFeed (only confirmed categories, never fake trajectories)
+        // Build overlays from EventFeed + Alerts.in.ua provider records (never fake trajectories)
         let proj = MapProjection::from_bounds(self.map_data.bounds, inner_map, 2.0, true, self.zoom, self.pan_x, self.pan_y);
         let mut overlay_items = Vec::new();
+        let mut by_key: HashMap<(String, ThreatCategoryId), MapOverlayItem> = HashMap::new();
+        let mut count_by_tid: HashMap<String, usize> = HashMap::new();
+
         if cfg.show_info_feed {
             let now = SimpleDateTime::now_local();
             let active_evs = feed.query(&EventFilter {
                 include_ended: false,
-                limit: Some(64),
+                limit: Some(128),
                 ..Default::default()
             });
-            let mut by_tid: HashMap<String, MapOverlayItem> = HashMap::new();
             for ev in active_evs {
+                if !crate::threat_feed::source_matches_config(&ev.source, &cfg.threat_source) {
+                    continue;
+                }
                 let age_sec = (now.to_epoch_seconds() - ev.primary_timestamp().to_epoch_seconds()).max(0);
-                let intercepted_recent = ev.status == EventStatus::Intercepted && age_sec <= 60;
-                // Do not clutter the map with `+1/+2` badges for generic administrative alerts;
-                // unread counts live on the `Стрічка (N)` footer button.
+                let intercepted_recent = ev.status == EventStatus::Intercepted && age_sec <= 90;
                 if !ev.category.is_known() && !intercepted_recent {
                     continue;
                 }
-                let entry = by_tid.entry(ev.territory_id.clone()).or_insert_with(|| MapOverlayItem {
-                    territory_id: ev.territory_id.clone(),
-                    category: ev.category,
-                    unread_count: 0,
-                    age_label: format_relative_time(ev.primary_timestamp(), now, en)
-                        .replace(" тому", "")
-                        .replace(" ago", ""),
-                    intercepted_recent,
-                });
-                if !ev.is_read {
-                    entry.unread_count += 1;
+                let st = statuses.get(&ev.territory_id).copied().unwrap_or(TerritoryStatus::NoData);
+                let is_active_alert = matches!(
+                    st,
+                    TerritoryStatus::Alert | TerritoryStatus::PartialAlert | TerritoryStatus::Warning
+                );
+                let ttl_sec = if is_active_alert { 20 * 60 } else { 8 * 60 };
+                if !intercepted_recent && age_sec > ttl_sec {
+                    continue;
                 }
+                let key = (ev.territory_id.clone(), ev.category);
+                if let Some(existing) = by_key.get_mut(&key) {
+                    if !ev.is_read {
+                        existing.unread_count += 1;
+                    }
+                    continue;
+                }
+                let tid_cnt = count_by_tid.entry(ev.territory_id.clone()).or_insert(0);
+                if *tid_cnt >= 2 {
+                    continue;
+                }
+                *tid_cnt += 1;
+                by_key.insert(
+                    key,
+                    MapOverlayItem {
+                        territory_id: ev.territory_id.clone(),
+                        category: ev.category,
+                        unread_count: if ev.is_read { 0 } else { 1 },
+                        age_label: format_relative_time(ev.primary_timestamp(), now, en)
+                            .replace(" тому", "")
+                            .replace(" ago", ""),
+                        intercepted_recent,
+                    },
+                );
             }
-            overlay_items = by_tid.into_values().collect();
         }
+
+        // Also surface structured threat categories directly from provider_resp (e.g. Alerts.in.ua)
+        if let Some(pr) = provider_resp {
+            for rec in pr.records.values() {
+                if !rec.state.is_active_threat() {
+                    continue;
+                }
+                let Some(cat) = rec.threat_category.filter(|c| c.is_known()) else {
+                    continue;
+                };
+                let key = (rec.id.clone(), cat);
+                if by_key.contains_key(&key) {
+                    continue;
+                }
+                let tid_cnt = count_by_tid.entry(rec.id.clone()).or_insert(0);
+                if *tid_cnt >= 2 {
+                    continue;
+                }
+                *tid_cnt += 1;
+                by_key.insert(
+                    key,
+                    MapOverlayItem {
+                        territory_id: rec.id.clone(),
+                        category: cat,
+                        unread_count: 0,
+                        age_label: String::new(),
+                        intercepted_recent: false,
+                    },
+                );
+            }
+        }
+        overlay_items.extend(by_key.into_values());
         draw_map_overlays(
             d2d,
             inner_map,
@@ -1723,16 +1801,77 @@ impl PopupState {
         d2d.draw_text(&format!("{}s", cfg.effective_poll_interval_sec()), &tf_btn, lay.poll_lbl, fg);
         draw_btn(lay.poll_inc, "+", false, self.hover_hit == PopupHit::PollInc);
 
-        // Row 3: Alerts.in.ua Token (DPAPI protected) + Test Connection
-        let tok_txt = if cfg.has_alerts_in_ua_token() {
-            if en { "Alerts.in.ua token: DPAPI encrypted" } else { "Токен Alerts.in.ua: захищено (DPAPI)" }
-        } else if en {
-            "Alerts.in.ua token: not set"
+        // Row 3: Alerts.in.ua Token input box (DPAPI protected) + Get key + Paste/Save + Clear + Test Connection
+        let in_bg = if self.token_editing {
+            if light { Rgba::u8(255, 255, 255, 245) } else { Rgba::u8(16, 18, 22, 238) }
+        } else if self.hover_hit == PopupHit::TokenInput {
+            surf.ctrl_hover
+        } else if light {
+            Rgba::u8(255, 255, 255, 196)
         } else {
-            "Токен Alerts.in.ua: не задано"
+            Rgba::u8(18, 20, 25, 200)
         };
-        d2d.draw_text(tok_txt, &tf_lbl, lay.token_lbl, if cfg.has_alerts_in_ua_token() { green_col } else { upd_col });
-        draw_btn(lay.token_paste, if en { "Paste" } else { "Вставити" }, false, self.hover_hit == PopupHit::TokenPaste);
+        let in_bd = if self.token_editing {
+            green_col
+        } else if cfg.has_alerts_in_ua_token() {
+            if light { Rgba::u8(19, 115, 51, 130) } else { Rgba::u8(86, 194, 136, 130) }
+        } else {
+            surf.ctrl_border
+        };
+        d2d.fill_rr(lay.token_lbl, 6.0, in_bg);
+        d2d.stroke_rr(lay.token_lbl, 6.0, in_bd, if self.token_editing { 1.5 } else { 1.0 });
+
+        let (tok_txt, tok_col) = if self.token_editing {
+            if self.token_draft.is_empty() {
+                (
+                    if en { "Type or Ctrl+V |".to_string() } else { "Введіть або Ctrl+V |".to_string() },
+                    upd_col,
+                )
+            } else {
+                let chars: Vec<char> = self.token_draft.chars().collect();
+                let show_tail = chars.len().min(4);
+                let dots = chars.len().saturating_sub(show_tail).min(8);
+                let tail: String = chars[chars.len() - show_tail..].iter().collect();
+                (format!("{}{}|", "•".repeat(dots), tail), title_col)
+            }
+        } else if cfg.has_alerts_in_ua_token() {
+            ("•••••••••• (DPAPI)".to_string(), green_col)
+        } else {
+            (
+                if en { "Alerts.in.ua token…".to_string() } else { "Токен Alerts.in.ua…".to_string() },
+                upd_col,
+            )
+        };
+        d2d.draw_text(
+            &tok_txt,
+            &tf_lbl,
+            rectf(
+                lay.token_lbl.left + 8.0,
+                lay.token_lbl.top,
+                (lay.token_lbl.right - lay.token_lbl.left) - 12.0,
+                lay.token_lbl.bottom - lay.token_lbl.top,
+            ),
+            tok_col,
+        );
+
+        draw_btn(lay.token_get, if en { "Get key" } else { "Отримати" }, false, self.hover_hit == PopupHit::TokenGet);
+        let save_ready = self.token_editing && !self.token_draft.is_empty();
+        if save_ready {
+            d2d.fill_rr(
+                lay.token_paste,
+                6.0,
+                if light { Rgba::hex(0x137333, 1.0) } else { Rgba::u8(33, 96, 66, 236) },
+            );
+            d2d.stroke_rr(lay.token_paste, 6.0, green_col, 1.0);
+            d2d.draw_text(
+                if en { "Save" } else { "Зберегти" },
+                &tf_btn,
+                lay.token_paste,
+                Rgba::hex(0xffffff, 1.0),
+            );
+        } else {
+            draw_btn(lay.token_paste, if en { "Paste" } else { "Вставити" }, false, self.hover_hit == PopupHit::TokenPaste);
+        }
         draw_btn(lay.token_clear, if en { "Clear" } else { "Очистити" }, false, self.hover_hit == PopupHit::TokenClear);
         draw_btn(
             lay.test_conn,
@@ -1752,17 +1891,29 @@ impl PopupState {
         d2d.stroke_rr(lay.probe_strip, 6.0, surf.ctrl_border, 0.8);
         if probe_results.is_empty() {
             d2d.draw_text(
-                if en { "Click 'Test connection' to check NEPTUN, Ubilling, and Alerts.in.ua" } else { "Натисніть «Тест з'єднання» для перевірки NEPTUN, Ubilling та Alerts.in.ua" },
+                if en { "Click 'Test connection' to check NEPTUN, Ubilling, Alerts.in.ua & Threats" } else { "Натисніть «Тест з'єднання» для перевірки NEPTUN, Ubilling, Alerts.in.ua та Цілей" },
                 &tf_mono,
                 rectf(lay.probe_strip.left + 10.0, lay.probe_strip.top, lay.probe_strip.right - lay.probe_strip.left - 20.0, lay.probe_strip.bottom - lay.probe_strip.top),
                 upd_col,
             );
         } else {
             let slot_w = (lay.probe_strip.right - lay.probe_strip.left - 16.0) / probe_results.len().max(1) as f32;
+            let max_chars = ((slot_w - 8.0) / if lay.compact { 5.3 } else { 5.9 }).floor().max(10.0) as usize;
             for (i, p) in probe_results.iter().enumerate() {
                 let px = lay.probe_strip.left + 8.0 + i as f32 * slot_w;
-                let col = if p.ok { green_col } else if light { Rgba::hex(0xc42b1c, 1.0) } else { Rgba::hex(0xff7b72, 1.0) };
-                let s = format!("{}: {} ({})", p.display_name, p.detail, p.checked_at.format_hhmm());
+                let col = if p.ok {
+                    green_col
+                } else if p.neutral {
+                    if light { Rgba::hex(0x8a5a00, 1.0) } else { Rgba::hex(0xd4a72c, 1.0) }
+                } else if light {
+                    Rgba::hex(0xc42b1c, 1.0)
+                } else {
+                    Rgba::hex(0xff7b72, 1.0)
+                };
+                let mut s = format!("{}: {}", p.display_name, p.detail);
+                if s.chars().count() > max_chars {
+                    s = format!("{}…", s.chars().take(max_chars.saturating_sub(1)).collect::<String>());
+                }
                 d2d.draw_text(&s, &tf_mono, rectf(px, lay.probe_strip.top, slot_w - 6.0, lay.probe_strip.bottom - lay.probe_strip.top), col);
             }
         }
@@ -1790,6 +1941,38 @@ impl PopupState {
         draw_chk(lay.chk_notify_status, if en { "Notify: status change" } else { "Сповіщення: зміна статусу" }, cfg.notify_status_change, self.hover_hit == PopupHit::ChkNotifyStatus);
         draw_chk(lay.chk_notify_error, if en { "Notify: source errors" } else { "Сповіщення: помилки джерел" }, cfg.notify_source_error, self.hover_hit == PopupHit::ChkNotifyError);
         draw_chk(lay.chk_sound, if en { "Siren sound (official only)" } else { "Звук сирени (лише офіційна)" }, cfg.sound_enabled, self.hover_hit == PopupHit::ChkSound);
+
+        // Threat source selector dropdown in Col 2 Row 5
+        d2d.fill_rr(
+            lay.threat_source_combo,
+            6.0,
+            if self.hover_hit == PopupHit::ThreatSourceCombo { surf.ctrl_hover } else { surf.ctrl_bg },
+        );
+        d2d.stroke_rr(lay.threat_source_combo, 6.0, surf.ctrl_border, 1.0);
+        let t_src = crate::threat_feed::ThreatFeedSource::from_key(&cfg.threat_source);
+        let t_lbl = if en {
+            format!("Targets: {}", t_src.short_label(true))
+        } else {
+            format!("Цілі: {}", t_src.short_label(false))
+        };
+        d2d.draw_text(
+            &t_lbl,
+            &tf_lbl,
+            rectf(
+                lay.threat_source_combo.left + 8.0,
+                lay.threat_source_combo.top,
+                (lay.threat_source_combo.right - lay.threat_source_combo.left) - 24.0,
+                lay.threat_source_combo.bottom - lay.threat_source_combo.top,
+            ),
+            title_col,
+        );
+        d2d.draw_chevron_down(
+            lay.threat_source_combo.right - 12.0,
+            (lay.threat_source_combo.top + lay.threat_source_combo.bottom) * 0.5,
+            10.0,
+            ico_col,
+            1.4,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1957,6 +2140,25 @@ mod tests {
         assert!(inside(lay.map_rect, lay.test_conn));
         assert!(!overlaps(lay.source_combo, lay.mode_toggle));
         assert!(!overlaps(lay.mode_toggle, lay.fallback_combo));
+        assert!(inside(lay.map_rect, lay.token_lbl));
+        assert!(inside(lay.map_rect, lay.token_get));
+        assert!(inside(lay.map_rect, lay.threat_source_combo));
+        assert!(!overlaps(lay.token_lbl, lay.token_get));
+        assert!(!overlaps(lay.token_get, lay.token_paste));
+        assert!(!overlaps(lay.token_paste, lay.token_clear));
+        assert!(!overlaps(lay.token_clear, lay.test_conn));
+        assert_eq!(
+            lay.hit_test(lay.token_lbl.left + 8.0, lay.token_lbl.top + 8.0, PopupTab::Settings, false),
+            PopupHit::TokenInput
+        );
+        assert_eq!(
+            lay.hit_test(lay.token_get.left + 8.0, lay.token_get.top + 8.0, PopupTab::Settings, false),
+            PopupHit::TokenGet
+        );
+        assert_eq!(
+            lay.hit_test(lay.threat_source_combo.left + 8.0, lay.threat_source_combo.top + 8.0, PopupTab::Settings, false),
+            PopupHit::ThreatSourceCombo
+        );
     }
 
     #[test]
@@ -1974,6 +2176,10 @@ mod tests {
         assert!(!overlaps(forced_cmp.legend_btn, forced_cmp.settings_btn));
         assert!(inside(forced_cmp.map_rect, forced_cmp.chk_autostart));
         assert!(inside(forced_cmp.map_rect, forced_cmp.probe_strip));
+        assert!(inside(forced_cmp.map_rect, forced_cmp.token_lbl));
+        assert!(inside(forced_cmp.map_rect, forced_cmp.token_get));
+        assert!(inside(forced_cmp.map_rect, forced_cmp.threat_source_combo));
+        assert!(!overlaps(forced_cmp.token_lbl, forced_cmp.token_get));
         assert!(forced_cmp.feed_visible_rows >= 3);
     }
 

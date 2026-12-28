@@ -57,6 +57,7 @@ pub struct ProviderProbeStatus {
     pub id: String,
     pub display_name: String,
     pub ok: bool,
+    pub neutral: bool,
     pub latency_ms: Option<u64>,
     pub detail: String,
     pub checked_at: SimpleDateTime,
@@ -70,7 +71,7 @@ pub fn probe_all_providers(cfg: &WidgetConfig) -> Vec<ProviderProbeStatus> {
         request_timeout_ms: 6_000,
         ..FetchOptions::default()
     };
-    let mut out = Vec::with_capacity(3);
+    let mut out = Vec::with_capacity(4);
 
     // 1. NEPTUN
     let nep = NeptunProvider::new();
@@ -80,6 +81,7 @@ pub fn probe_all_providers(cfg: &WidgetConfig) -> Vec<ProviderProbeStatus> {
             id: "neptun".to_string(),
             display_name: "NEPTUN".to_string(),
             ok: true,
+            neutral: false,
             latency_ms: Some(resp.timing.latency_ms),
             detail: if en {
                 format!("OK · {} ms", resp.timing.latency_ms)
@@ -92,6 +94,7 @@ pub fn probe_all_providers(cfg: &WidgetConfig) -> Vec<ProviderProbeStatus> {
             id: "neptun".to_string(),
             display_name: "NEPTUN".to_string(),
             ok: false,
+            neutral: false,
             latency_ms: None,
             detail: e.user_message(en),
             checked_at: checked,
@@ -104,8 +107,9 @@ pub fn probe_all_providers(cfg: &WidgetConfig) -> Vec<ProviderProbeStatus> {
     match ub.fetch_statuses(opts) {
         Ok(resp) => out.push(ProviderProbeStatus {
             id: "ubilling".to_string(),
-            display_name: format!("Ubilling ({})", cfg.ubilling_source),
+            display_name: "Ubilling".to_string(),
             ok: true,
+            neutral: false,
             latency_ms: Some(resp.timing.latency_ms),
             detail: if en {
                 format!("OK · {} ms", resp.timing.latency_ms)
@@ -116,8 +120,9 @@ pub fn probe_all_providers(cfg: &WidgetConfig) -> Vec<ProviderProbeStatus> {
         }),
         Err(e) => out.push(ProviderProbeStatus {
             id: "ubilling".to_string(),
-            display_name: format!("Ubilling ({})", cfg.ubilling_source),
+            display_name: "Ubilling".to_string(),
             ok: false,
+            neutral: false,
             latency_ms: None,
             detail: e.user_message(en),
             checked_at: checked,
@@ -132,11 +137,12 @@ pub fn probe_all_providers(cfg: &WidgetConfig) -> Vec<ProviderProbeStatus> {
             id: "alerts_in_ua".to_string(),
             display_name: "Alerts.in.ua".to_string(),
             ok: false,
+            neutral: true,
             latency_ms: None,
             detail: if en {
-                "Token not set".to_string()
+                "no token".to_string()
             } else {
-                "Токен не задано".to_string()
+                "без токена".to_string()
             },
             checked_at: checked,
         });
@@ -147,6 +153,7 @@ pub fn probe_all_providers(cfg: &WidgetConfig) -> Vec<ProviderProbeStatus> {
                 id: "alerts_in_ua".to_string(),
                 display_name: "Alerts.in.ua".to_string(),
                 ok: true,
+                neutral: false,
                 latency_ms: Some(resp.timing.latency_ms),
                 detail: if en {
                     format!("OK · {} ms", resp.timing.latency_ms)
@@ -159,11 +166,35 @@ pub fn probe_all_providers(cfg: &WidgetConfig) -> Vec<ProviderProbeStatus> {
                 id: "alerts_in_ua".to_string(),
                 display_name: "Alerts.in.ua".to_string(),
                 ok: false,
+                neutral: false,
                 latency_ms: None,
                 detail: e.user_message(en),
                 checked_at: checked,
             }),
         }
+    }
+
+    // 4. Aerial threat feed (when enabled)
+    if cfg.show_info_feed && cfg.threat_source != "off" {
+        let src = crate::threat_feed::ThreatFeedSource::from_key(&cfg.threat_source);
+        let checked = SimpleDateTime::now_local();
+        let res = crate::threat_feed::fetch_threat_feed(src, 5_000);
+        out.push(ProviderProbeStatus {
+            id: "threat_feed".to_string(),
+            display_name: if en { "Threats".to_string() } else { "Цілі".to_string() },
+            ok: res.error.is_none(),
+            neutral: false,
+            latency_ms: Some(res.latency_ms),
+            detail: match res.error {
+                None => if en {
+                    format!("{} · {}ms", res.events.len(), res.latency_ms)
+                } else {
+                    format!("{} · {}мс", res.events.len(), res.latency_ms)
+                },
+                Some(e) => e,
+            },
+            checked_at: checked,
+        });
     }
 
     out

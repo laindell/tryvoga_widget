@@ -1,14 +1,17 @@
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    SetWindowLongW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::config::to_wide_null;
@@ -25,7 +28,51 @@ const DESKTOP_CLASSES: &[&str] = &[
     "Progman",
     "WorkerW",
     "Windows.UI.Core.CoreWindow",
+    "Xaml_WindowedPopupClass",
 ];
+
+const OVERLAY_EXEMPT_EXES: &[&str] = &[
+    "screenclippinghost.exe",
+    "snippingtool.exe",
+    "screensketch.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "searchhost.exe",
+    "sharex.exe",
+    "lightshot.exe",
+    "greenshot.exe",
+    "flameshot.exe",
+    "snipaste.exe",
+    "picpick.exe",
+    "gyazo.exe",
+];
+
+fn foreground_process_basename(hwnd: HWND) -> Option<String> {
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let name = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+        Some(name.to_ascii_lowercase())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskbarEdge {
@@ -319,6 +366,11 @@ pub fn is_fullscreen_app_active(self_hwnds: &[HWND]) -> bool {
         if len > 0 {
             let cls = String::from_utf16_lossy(&buf[..len as usize]);
             if DESKTOP_CLASSES.contains(&cls.as_str()) {
+                return false;
+            }
+        }
+        if let Some(exe) = foreground_process_basename(fg) {
+            if OVERLAY_EXEMPT_EXES.contains(&exe.as_str()) {
                 return false;
             }
         }
