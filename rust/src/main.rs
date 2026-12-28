@@ -1254,35 +1254,36 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                             log_info(&format!("Alerts updated: {active_cnt} active"));
                         }
                     }
-                    if let Some(ref cur_snap) = a.snapshot {
-                        let actions = evaluate_transition_notifications(
+                    let actions = a.snapshot.as_ref().map(|cur_snap| {
+                        evaluate_transition_notifications(
                             prev_level,
                             &st,
                             cur_snap,
                             &a.cfg,
                             &mut a.sync_state,
                             Instant::now(),
-                        );
-                        for act in actions {
-                            if act.play_siren {
-                                play_alert_sound();
-                            }
-                            if !act.title.is_empty() || !act.body.is_empty() {
-                                show_tray_notification(
-                                    a.pill_hwnd,
-                                    &act.title,
-                                    &act.body,
-                                    act.kind == background_sync::NotificationKind::SourceError,
-                                );
-                            }
-                        }
-                    }
+                        )
+                    }).unwrap_or_default();
                     let next_poll = a.sync_state.compute_next_poll_sec(a.cfg.effective_poll_interval_sec(), retry_after);
                     unsafe {
                         let _ = SetTimer(a.pill_hwnd, TIMER_POLL, next_poll * 1000, None);
                     }
                     a.last_level = Some(st.level);
+                    // Update tray icon & UI BEFORE sending toast so header dot matches new severity
                     render_all(a);
+                    for act in actions {
+                        if act.play_siren {
+                            play_alert_sound();
+                        }
+                        if !act.title.is_empty() || !act.body.is_empty() {
+                            show_tray_notification(
+                                a.pill_hwnd,
+                                &act.title,
+                                &act.body,
+                                act.level,
+                            );
+                        }
+                    }
                 }
             });
             LRESULT(0)

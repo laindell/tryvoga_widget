@@ -12,9 +12,15 @@
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_INFO, NIIF_ERROR, NIIF_INFO, NIIF_NOSOUND, NIM_MODIFY, NOTIFYICONDATAW,
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HBITMAP, HDC,
 };
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_INFO, NIIF_ERROR, NIIF_INFO, NIIF_LARGE_ICON, NIIF_NOSOUND, NIIF_USER,
+    NIM_MODIFY, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon, HICON, ICONINFO};
 
 use crate::alerts_in_ua_provider::AlertsInUaProvider;
 use crate::api::{AlertLevel, AlertSnapshot, RegionStatus, SimpleDateTime};
@@ -252,6 +258,7 @@ pub enum NotificationKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationAction {
     pub kind: NotificationKind,
+    pub level: AlertLevel,
     pub title: String,
     pub body: String,
     pub play_siren: bool,
@@ -295,6 +302,7 @@ pub fn evaluate_transition_notifications(
                     .unwrap_or_else(|| if en { "All sources unavailable" } else { "Усі джерела недоступні" }.to_string());
                 actions.push(NotificationAction {
                     kind: NotificationKind::SourceError,
+                    level: AlertLevel::Error,
                     title: if en { "Alert source error" } else { "Помилка джерела тривог" }.to_string(),
                     body: msg,
                     play_siren: false,
@@ -327,6 +335,7 @@ pub fn evaluate_transition_notifications(
         if cfg.notify_official_alert {
             actions.push(NotificationAction {
                 kind: NotificationKind::OfficialAlert,
+                level: AlertLevel::Alert,
                 title: if en { "Air Raid Alert" } else { "Повітряна тривога" }.to_string(),
                 body: if en {
                     format!("Alert declared in {rname}")
@@ -338,37 +347,45 @@ pub fn evaluate_transition_notifications(
         } else if play_siren {
             actions.push(NotificationAction {
                 kind: NotificationKind::OfficialAlert,
+                level: AlertLevel::Alert,
                 title: String::new(),
                 body: String::new(),
                 play_siren: true,
             });
         }
     } else if cfg.notify_status_change {
-        let body = match status.level {
-            AlertLevel::Clear if prev == AlertLevel::Alert => {
-                if en { format!("All clear in {rname}") } else { format!("Відбій тривоги: {rname}") }
-            }
-            AlertLevel::Clear => {
-                if en { format!("All clear: {rname}") } else { format!("Спокійно: {rname}") }
-            }
-            AlertLevel::Nearby => {
-                if en { format!("Alert in neighboring region ({rname})") } else { format!("Тривога поруч ({rname})") }
-            }
-            AlertLevel::Warning => {
-                if en { format!("Yellow threat level: {rname}") } else { format!("Жовтий рівень: {rname}") }
-            }
-            AlertLevel::Uncertain => {
-                if en { format!("Sources disagree for {rname}") } else { format!("Конфлікт джерел: {rname}") }
-            }
-            AlertLevel::NoData => {
-                if en { format!("No data for {rname}") } else { format!("Немає даних: {rname}") }
-            }
-            AlertLevel::Alert | AlertLevel::Error => String::new(),
+        let (title, body) = match status.level {
+            AlertLevel::Clear if matches!(prev, AlertLevel::Alert | AlertLevel::Warning) => (
+                if en { "All Clear" } else { "Відбій тривоги" },
+                if en { format!("All clear in {rname}") } else { format!("Спокійно: {rname}") },
+            ),
+            AlertLevel::Clear => (
+                if en { "All Clear" } else { "Тривоги немає" },
+                if en { format!("All clear: {rname}") } else { format!("Спокійно: {rname}") },
+            ),
+            AlertLevel::Nearby => (
+                if en { "Alert Nearby" } else { "Тривога поруч" },
+                if en { format!("Alert in neighboring region ({rname})") } else { format!("Тривога поруч ({rname})") },
+            ),
+            AlertLevel::Warning => (
+                if en { "Yellow Alert Level" } else { "Жовтий рівень загрози" },
+                if en { format!("Yellow threat level: {rname}") } else { format!("Жовтий рівень: {rname}") },
+            ),
+            AlertLevel::Uncertain => (
+                if en { "Source Conflict" } else { "Конфлікт джерел" },
+                if en { format!("Sources disagree for {rname}") } else { format!("Конфлікт джерел: {rname}") },
+            ),
+            AlertLevel::NoData => (
+                if en { "No Data" } else { "Немає даних" },
+                if en { format!("No data for {rname}") } else { format!("Немає даних: {rname}") },
+            ),
+            AlertLevel::Alert | AlertLevel::Error => ("", String::new()),
         };
         if !body.is_empty() {
             actions.push(NotificationAction {
                 kind: NotificationKind::StatusChange,
-                title: if en { "Alert status changed" } else { "Зміна статусу" }.to_string(),
+                level: status.level,
+                title: title.to_string(),
                 body,
                 play_siren: false,
             });
@@ -378,17 +395,190 @@ pub fn evaluate_transition_notifications(
     actions
 }
 
-/// Sends a native Windows tray balloon notification without stealing focus.
-pub fn show_tray_notification(pill_hwnd: HWND, title: &str, body: &str, is_error: bool) {
+#[inline]
+fn dist_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq > 1e-6 {
+        (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cx = ax + t * dx;
+    let cy = ay + t * dy;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
+#[inline]
+fn smooth_cov(signed_dist: f32) -> f32 {
+    (0.5 - signed_dist).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn hex_rgb(hex: u32) -> [f32; 3] {
+    [
+        ((hex >> 16) & 0xFF) as f32 / 255.0,
+        ((hex >> 8) & 0xFF) as f32 / 255.0,
+        (hex & 0xFF) as f32 / 255.0,
+    ]
+}
+
+#[inline]
+fn blend_rgb(dst: [f32; 3], src: [f32; 3], a: f32) -> [f32; 3] {
+    [
+        dst[0] * (1.0 - a) + src[0] * a,
+        dst[1] * (1.0 - a) + src[1] * a,
+        dst[2] * (1.0 - a) + src[2] * a,
+    ]
+}
+
+/// Builds a crisp anti-aliased 48x48 severity-matched badge `HICON` for Windows toast notifications.
+/// Caller must release the returned icon handle with `DestroyIcon`.
+pub fn create_notification_badge_icon(level: AlertLevel) -> Option<HICON> {
+    const SZ: i32 = 48;
+    let (bg_hex, rim_hex) = match level {
+        AlertLevel::Alert => (0xd93829u32, 0xff7b72u32),
+        AlertLevel::Warning => (0xc98a12u32, 0xf5c451u32),
+        AlertLevel::Nearby => (0x7c3aedu32, 0xc49bffu32),
+        AlertLevel::Clear => (0x198754u32, 0x56c288u32),
+        AlertLevel::Uncertain => (0xbe185du32, 0xf472b6u32),
+        AlertLevel::Error | AlertLevel::NoData => (0x4b5563u32, 0x9ca3afu32),
+    };
+    let bg = hex_rgb(bg_hex);
+    let rim = hex_rgb(rim_hex);
+    let white = [1.0f32, 1.0, 1.0];
+
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = SZ;
+    bmi.bmiHeader.biHeight = -SZ; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB.0;
+
+    let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    unsafe {
+        let color_bmp: HBITMAP =
+            CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0).ok()?;
+        if bits_ptr.is_null() {
+            let _ = DeleteObject(color_bmp);
+            return None;
+        }
+        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (SZ * SZ * 4) as usize);
+        let cx = 23.5f32;
+        let cy = 23.5f32;
+        let outer_r = 21.5f32;
+
+        for y in 0..SZ {
+            for x in 0..SZ {
+                let px = x as f32;
+                let py = y as f32;
+                let d_circle = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - outer_r;
+                let alpha = smooth_cov(d_circle);
+                let idx = ((y * SZ + x) * 4) as usize;
+                if alpha <= 0.001 {
+                    pixels[idx] = 0;
+                    pixels[idx + 1] = 0;
+                    pixels[idx + 2] = 0;
+                    pixels[idx + 3] = 0;
+                    continue;
+                }
+
+                // Base circle + subtle lighter inner rim
+                let rim_band = smooth_cov((d_circle + 1.0).abs() - 0.85);
+                let mut rgb = blend_rgb(bg, rim, rim_band * 0.72);
+
+                // Anti-aliased severity glyph
+                let glyph_a = match level {
+                    AlertLevel::Alert => {
+                        let d_stem = dist_segment(px, py, cx, 11.5, cx, 26.5) - 2.6;
+                        let d_dot = ((px - cx).powi(2) + (py - 34.5).powi(2)).sqrt() - 2.8;
+                        smooth_cov(d_stem.min(d_dot))
+                    }
+                    AlertLevel::Warning => {
+                        let d_stem = dist_segment(px, py, cx, 14.5, cx, 26.0) - 2.15;
+                        let d_dot = ((px - cx).powi(2) + (py - 32.0).powi(2)).sqrt() - 2.25;
+                        let tx0 = cx;
+                        let ty0 = 9.0f32;
+                        let tx1 = 10.5f32;
+                        let ty1 = 35.5f32;
+                        let tx2 = 36.5f32;
+                        let ty2 = 35.5f32;
+                        let d_tri = dist_segment(px, py, tx0, ty0, tx1, ty1)
+                            .min(dist_segment(px, py, tx1, ty1, tx2, ty2))
+                            .min(dist_segment(px, py, tx2, ty2, tx0, ty0))
+                            - 1.3;
+                        smooth_cov(d_stem.min(d_dot)).max(smooth_cov(d_tri) * 0.55)
+                    }
+                    AlertLevel::Nearby => {
+                        let r = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+                        let d_r1 = (r - 12.2).abs() - 1.35;
+                        let d_r2 = (r - 6.8).abs() - 1.35;
+                        let d_dot = r - 2.8;
+                        smooth_cov(d_r1.min(d_r2).min(d_dot))
+                    }
+                    AlertLevel::Clear => {
+                        let d1 = dist_segment(px, py, 14.0, 24.5, 20.8, 31.3) - 2.7;
+                        let d2 = dist_segment(px, py, 20.8, 31.3, 33.5, 16.8) - 2.7;
+                        smooth_cov(d1.min(d2))
+                    }
+                    AlertLevel::Uncertain => {
+                        let d_diam = ((px - cx).abs() + (py - cy).abs() - 12.5).abs() * 0.7071 - 1.35;
+                        let d_stem = dist_segment(px, py, cx, 16.5, cx, 24.5) - 2.0;
+                        let d_dot = ((px - cx).powi(2) + (py - 29.8).powi(2)).sqrt() - 2.1;
+                        smooth_cov(d_diam.min(d_stem).min(d_dot))
+                    }
+                    AlertLevel::Error | AlertLevel::NoData => {
+                        let d1 = dist_segment(px, py, 15.5, 15.5, 31.5, 31.5) - 2.4;
+                        let d2 = dist_segment(px, py, 31.5, 15.5, 15.5, 31.5) - 2.4;
+                        smooth_cov(d1.min(d2))
+                    }
+                };
+                if glyph_a > 0.001 {
+                    rgb = blend_rgb(rgb, white, glyph_a);
+                }
+
+                // Store premultiplied BGRA
+                pixels[idx] = (rgb[2] * alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+                pixels[idx + 1] = (rgb[1] * alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+                pixels[idx + 2] = (rgb[0] * alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+                pixels[idx + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+
+        let mask_bmp: HBITMAP = CreateBitmap(SZ, SZ, 1, 1, None);
+        let ii = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let icon = CreateIconIndirect(&ii).ok();
+        let _ = DeleteObject(mask_bmp);
+        let _ = DeleteObject(color_bmp);
+        icon
+    }
+}
+
+/// Sends a native Windows tray balloon notification with a severity-matched custom badge icon.
+pub fn show_tray_notification(pill_hwnd: HWND, title: &str, body: &str, level: AlertLevel) {
     if title.is_empty() && body.is_empty() {
         return;
     }
+    let custom_icon = create_notification_badge_icon(level);
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: pill_hwnd,
         uID: 1,
         uFlags: NIF_INFO,
-        dwInfoFlags: NIIF_NOSOUND | if is_error { NIIF_ERROR } else { NIIF_INFO },
+        dwInfoFlags: if custom_icon.is_some() {
+            NIIF_NOSOUND | NIIF_USER | NIIF_LARGE_ICON
+        } else {
+            NIIF_NOSOUND | if level == AlertLevel::Error { NIIF_ERROR } else { NIIF_INFO }
+        },
+        hBalloonIcon: custom_icon.unwrap_or_default(),
         ..Default::default()
     };
     let title_w: Vec<u16> = title.encode_utf16().take(63).collect();
@@ -397,6 +587,9 @@ pub fn show_tray_notification(pill_hwnd: HWND, title: &str, body: &str, is_error
     nid.szInfo[..body_w.len()].copy_from_slice(&body_w);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if let Some(hicon) = custom_icon {
+            let _ = DestroyIcon(hicon);
+        }
     }
 }
 
@@ -524,5 +717,25 @@ mod tests {
             effective_transport_mode("neptun", SyncTransportMode::WebSocketIfAllowed),
             SyncTransportMode::Polling
         );
+    }
+
+    #[test]
+    fn test_custom_notification_badge_icons_created_for_all_levels() {
+        for lvl in [
+            AlertLevel::Alert,
+            AlertLevel::Warning,
+            AlertLevel::Nearby,
+            AlertLevel::Clear,
+            AlertLevel::Uncertain,
+            AlertLevel::NoData,
+            AlertLevel::Error,
+        ] {
+            let icon = create_notification_badge_icon(lvl)
+                .expect(&format!("badge icon for {lvl:?}"));
+            assert!(!icon.0.is_null(), "icon handle must be non-null for {lvl:?}");
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+        }
     }
 }
