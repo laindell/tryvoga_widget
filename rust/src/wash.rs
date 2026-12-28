@@ -1,4 +1,4 @@
-use crate::api::AlertLevel;
+use crate::api::{AlertLevel, NearbyThreatKind};
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     if (edge0 - edge1).abs() < 1e-6 {
@@ -51,8 +51,19 @@ fn fbm(x: f32, y: f32, seed: i32, octaves: usize) -> f32 {
 }
 
 /// Generate a premultiplied BGRA textured diagonal brush wash (lower-left -> upper-right)
-/// matching the exact silhouette of the Python version, with native full-res grain.
+/// with native full-res grain. For `AlertLevel::Nearby`, blends emerald green with the
+/// active neighboring alert tint (yellow / orange / red).
 pub fn generate_wash_bgra(level: AlertLevel, width: u32, height: u32, is_light: bool) -> Option<Vec<u8>> {
+    generate_wash_bgra_with_nearby(level, NearbyThreatKind::Orange, width, height, is_light)
+}
+
+pub fn generate_wash_bgra_with_nearby(
+    level: AlertLevel,
+    nearby_kind: NearbyThreatKind,
+    width: u32,
+    height: u32,
+    is_light: bool,
+) -> Option<Vec<u8>> {
     if matches!(level, AlertLevel::Error | AlertLevel::NoData | AlertLevel::Uncertain) || width == 0 || height == 0 {
         return None;
     }
@@ -76,7 +87,7 @@ pub fn generate_wash_bgra(level: AlertLevel, width: u32, height: u32, is_light: 
 
             let (mut r_col, mut g_col, mut b_col, mut a_f) = match level {
                 AlertLevel::Nearby => {
-                    // Amethyst-violet wash for "alert in neighboring region" (distinct from yellow threat level)
+                    // Emerald-green base blended with translucent yellow/orange/red nearby threat tint
                     let edge_n = fbm(u * 5.2, v * 5.2, 11, 3) - 0.5;
                     let tip_n = fbm(s * 4.5, t * 14.0, 23, 3) - 0.5;
                     let bloom = fbm(u * 8.2 + 1.3, v * 8.2 - 0.7, 29, 3);
@@ -88,14 +99,20 @@ pub fn generate_wash_bgra(level: AlertLevel, width: u32, height: u32, is_light: 
                     let grad = 1.0 - 0.42 * smoothstep(0.05, 0.82, s);
                     let mask = ul * lr * end * grad;
                     let tex = 0.66 + 0.38 * bloom + 0.18 * (micro - 0.5);
-                    let peak = if is_light { 96.0 } else { 138.0 };
+                    let peak = if is_light { 87.0 } else { 124.0 };
                     let a = (mask * tex * peak).clamp(0.0, 255.0);
-                    if is_light {
-                        (124.0, 58.0, 237.0, a)
-                    } else {
-                        let sc = s.min(1.0);
-                        (154.0 + 28.0 * (1.0 - sc), 92.0 + 26.0 * (1.0 - sc), 232.0 + 20.0 * bloom * (1.0 - 0.25 * sc), a)
-                    }
+                    let hex = nearby_kind.tint_rgb_hex(is_light);
+                    let tr = ((hex >> 16) & 0xFF) as f32;
+                    let tg = ((hex >> 8) & 0xFF) as f32;
+                    let tb = (hex & 0xFF) as f32;
+                    let (gr, gg, gb) = if is_light { (24.0, 152.0, 88.0) } else { (48.0, 182.0, 114.0) };
+                    let mix = (0.66 * (1.0 - smoothstep(0.02, 0.60, s))).clamp(0.0, 0.66);
+                    (
+                        gr * (1.0 - mix) + tr * mix,
+                        gg * (1.0 - mix) + tg * mix,
+                        gb * (1.0 - mix) + tb * mix,
+                        a,
+                    )
                 }
                 AlertLevel::Warning => {
                     // Warm yellow wash reserved strictly for Alerts.in.ua yellow threat level
@@ -167,9 +184,9 @@ pub fn generate_wash_bgra(level: AlertLevel, width: u32, height: u32, is_light: 
                         let fine = hash2(x as i32, y as i32, 101);
                         let g = p * 0.65 + fine * 0.35;
                         if g >= 0.5 {
-                            (228.0, 200.0, 255.0, (g - 0.5) * 0.16)
+                            (255.0, 232.0, 185.0, (g - 0.5) * 0.15)
                         } else {
-                            (44.0, 20.0, 74.0, (0.5 - g) * 0.16)
+                            (18.0, 48.0, 34.0, (0.5 - g) * 0.15)
                         }
                     }
                     AlertLevel::Warning => {

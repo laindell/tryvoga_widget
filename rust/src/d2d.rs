@@ -3,13 +3,14 @@ use windows::Win32::Foundation::{POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
-    D2D1_FILL_MODE_ALTERNATE, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_FILL_MODE_ALTERNATE, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush,
+    ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES,
 };
@@ -144,6 +145,38 @@ impl D2dContext {
 
     pub fn brush(&self, c: Rgba) -> ID2D1SolidColorBrush {
         unsafe { self.dc_rt.CreateSolidColorBrush(&d2d_color(c), None).expect("brush") }
+    }
+
+    pub fn linear_gradient_brush(
+        &self,
+        start: D2D_POINT_2F,
+        end: D2D_POINT_2F,
+        c0: Rgba,
+        c1: Rgba,
+    ) -> Option<ID2D1LinearGradientBrush> {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: d2d_color(c0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: d2d_color(c1),
+            },
+        ];
+        unsafe {
+            let collection = self
+                .dc_rt
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .ok()?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: start,
+                endPoint: end,
+            };
+            self.dc_rt
+                .CreateLinearGradientBrush(&props, None, &collection)
+                .ok()
+        }
     }
 
     pub fn fill_rr(&self, r: D2D_RECT_F, rad: f32, fill: Rgba) {

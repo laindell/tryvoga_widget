@@ -1,17 +1,62 @@
 use std::collections::HashMap;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 
 use crate::api::{format_duration_lang, AlertLevel, RegionStatus, SimpleDateTime};
-use crate::d2d::{rectf, D2dContext, LayeredSurface};
+use crate::d2d::{pt, rectf, D2dContext, LayeredSurface};
 use crate::map_renderer::draw_ukraine_map;
 use crate::provider::TerritoryAlertState;
 use crate::regions::region_by_id;
 use crate::taskbar::TaskbarLayout;
 use crate::theme_sync::{Rgba, TaskbarAppearance};
 use windows::Win32::Foundation::HWND;
+
+pub(crate) fn draw_status_bar(
+    d2d: &D2dContext,
+    bar: D2D_RECT_F,
+    rad: f32,
+    horizontal_bar: bool,
+    level: AlertLevel,
+    line_col: Rgba,
+    is_light: bool,
+) {
+    if level != AlertLevel::Nearby {
+        d2d.fill_rr(bar, rad, line_col);
+        return;
+    }
+    let green = if is_light {
+        Rgba::hex(0x137333, 1.0)
+    } else {
+        Rgba::hex(0x42ba7c, 1.0)
+    };
+    d2d.fill_rr(bar, rad, green);
+
+    let (start, end) = if horizontal_bar {
+        (pt(bar.left, bar.top), pt(bar.left + (bar.right - bar.left) * 0.72, bar.top))
+    } else {
+        (pt(bar.left, bar.top), pt(bar.left, bar.top + (bar.bottom - bar.top) * 0.72))
+    };
+    let c0 = Rgba {
+        a: if is_light { 0.84 } else { 0.80 },
+        ..line_col
+    };
+    let c1 = Rgba { a: 0.0, ..line_col };
+    if let Some(gb) = d2d.linear_gradient_brush(start, end, c0, c1) {
+        unsafe {
+            d2d.dc_rt.FillRoundedRectangle(
+                &windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                    rect: bar,
+                    radiusX: rad,
+                    radiusY: rad,
+                },
+                &gb,
+            );
+        }
+    }
+}
 
 pub struct PillRenderer {
     pub surface: LayeredSurface,
@@ -56,9 +101,7 @@ impl PillRenderer {
             AlertLevel::Alert => {
                 if is_light { Rgba::hex(0xc42b1c, 1.0) } else { Rgba::hex(0xff5a52, 1.0) }
             }
-            AlertLevel::Nearby => {
-                if is_light { Rgba::hex(0x7c3aed, 1.0) } else { Rgba::hex(0xb77cff, 1.0) }
-            }
+            AlertLevel::Nearby => status.nearby_threat.accent_color(is_light),
             AlertLevel::Warning => {
                 if is_light { Rgba::hex(0x8a5a00, 1.0) } else { Rgba::hex(0xf2c14e, 1.0) }
             }
@@ -89,7 +132,7 @@ impl PillRenderer {
                 let bh = (r.bottom - r.top - 10.0).max(12.0);
                 rectf((lw - bw) / 2.0, (lh - bh) / 2.0, bw, bh)
             };
-            d2d.fill_rr(bar, 1.75, line_col);
+            draw_status_bar(d2d, bar, 1.75, layout.is_vertical, status.level, line_col, is_light);
             self.surface.end_draw_and_present(d2d, hwnd, px, py);
             return;
         }
@@ -99,9 +142,7 @@ impl PillRenderer {
             AlertLevel::Alert => {
                 if is_light { Rgba::hex(0xc42b1c, 1.0) } else { Rgba::hex(0xff7b72, 1.0) }
             }
-            AlertLevel::Nearby => {
-                if is_light { Rgba::hex(0x7c3aed, 1.0) } else { Rgba::hex(0xc49bff, 1.0) }
-            }
+            AlertLevel::Nearby => status.nearby_threat.accent_color(is_light),
             AlertLevel::Warning => {
                 if is_light { Rgba::hex(0x8a5a00, 1.0) } else { Rgba::hex(0xf5c451, 1.0) }
             }
@@ -119,7 +160,8 @@ impl PillRenderer {
         let dur_txt = format_duration_lang(&status.changed_at, None, en);
 
         if layout.is_vertical {
-            d2d.fill_rr(rectf(r.left + 10.0, r.top + 2.0, (r.right - r.left) - 20.0, 2.8), 1.4, line_col);
+            let v_bar = rectf(r.left + 10.0, r.top + 2.0, (r.right - r.left) - 20.0, 2.8);
+            draw_status_bar(d2d, v_bar, 1.4, true, status.level, line_col, is_light);
             let map_h = ((r.bottom - r.top) * 0.42).clamp(20.0, 28.0);
             let map_rect = rectf(r.left + 4.0, r.top + 7.0, (r.right - r.left) - 8.0, map_h);
             draw_ukraine_map(d2d, map_rect, alerts, states, status.region_id, None, None, true, is_light, 2.0, false, false, 1.0, 0.0, 0.0, en);
@@ -153,7 +195,8 @@ impl PillRenderer {
         }
 
         // Horizontal borderless pill
-        d2d.fill_rr(rectf(r.left + 2.0, r.top + 6.0, 3.0, (r.bottom - r.top) - 12.0), 1.5, line_col);
+        let h_bar = rectf(r.left + 2.0, r.top + 6.0, 3.0, (r.bottom - r.top) - 12.0);
+        draw_status_bar(d2d, h_bar, 1.5, false, status.level, line_col, is_light);
         let compact = (r.bottom - r.top) < 31.0;
         let map_pv = if compact { 2.0 } else { 4.0 };
         let map_rect = rectf(r.left + 9.0, r.top + map_pv, if compact { 40.0 } else { 42.0 }, (r.bottom - r.top) - 2.0 * map_pv);
@@ -221,5 +264,49 @@ impl PillRenderer {
         d2d.draw_text(&sub_text, &sf, rectf(tx, cy + if compact { 0.0 } else { 1.0 }, tw, if compact { 11.0 } else { 13.0 }), fg_sub);
 
         self.surface.end_draw_and_present(d2d, hwnd, px, py);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::NearbyThreatKind;
+
+    #[test]
+    fn test_nearby_status_bar_halfway_gradient_pixels() {
+        let d2d = D2dContext::new().expect("d2d init");
+        let mut surface = LayeredSurface::new();
+        assert!(surface.ensure(20, 36));
+        let bar = rectf(6.0, 4.0, 4.0, 28.0); // end y = 24.16
+
+        for kind in [NearbyThreatKind::Red, NearbyThreatKind::Yellow] {
+            assert!(surface.begin_draw(&d2d, 1.0));
+            draw_status_bar(
+                &d2d,
+                bar,
+                1.5,
+                false,
+                AlertLevel::Nearby,
+                kind.accent_color(false),
+                false,
+            );
+            unsafe {
+                let _ = d2d.dc_rt.EndDraw(None, None);
+            }
+            let px = surface.copy_bgra_pixels().expect("bgra pixels");
+            let at = |x: usize, y: usize| {
+                let i = (y * 20 + x) * 4;
+                (px[i + 2], px[i + 1], px[i], px[i + 3]) // (R, G, B, A)
+            };
+
+            let (tr, tg, _tb, ta) = at(8, 6);
+            assert!(ta >= 240, "{kind:?} top pixel alpha={ta}");
+            assert!(tr > 130, "{kind:?} top pixel should be warm-tinted: R={tr}, G={tg}");
+            assert!(tg > 90, "{kind:?} top pixel should still retain green underneath: R={tr}, G={tg}");
+
+            let (br, bg, _bb, ba) = at(8, 26);
+            assert!(ba >= 240, "{kind:?} bottom pixel alpha={ba}");
+            assert!(bg > br + 90 && br < 85 && bg > 165, "{kind:?} bottom pixel should be pure green: R={br}, G={bg}");
+        }
     }
 }

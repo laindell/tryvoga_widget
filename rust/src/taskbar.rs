@@ -11,7 +11,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 use crate::config::to_wide_null;
@@ -373,6 +373,10 @@ pub fn is_fullscreen_app_active(self_hwnds: &[HWND]) -> bool {
             if OVERLAY_EXEMPT_EXES.contains(&exe.as_str()) {
                 return false;
             }
+        }
+        let ex = GetWindowLongW(fg, GWL_EXSTYLE);
+        if (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0) as i32) != 0 {
+            return false;
         }
         let Some(fg_rect) = get_win_rect(fg) else {
             return false;

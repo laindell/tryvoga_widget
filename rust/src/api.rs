@@ -356,10 +356,44 @@ impl AlertSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NearbyThreatKind {
+    None,
+    Yellow,
+    Orange,
+    Red,
+}
+
+impl NearbyThreatKind {
+    pub fn accent_color(self, is_light: bool) -> crate::theme_sync::Rgba {
+        use crate::theme_sync::Rgba;
+        match (self, is_light) {
+            (Self::Yellow, false) => Rgba::hex(0xf2c14e, 1.0),
+            (Self::Yellow, true) => Rgba::hex(0xb7791f, 1.0),
+            (Self::Red, false) => Rgba::hex(0xf06a56, 1.0),
+            (Self::Red, true) => Rgba::hex(0xc43628, 1.0),
+            (Self::Orange | Self::None, false) => Rgba::hex(0xf29346, 1.0),
+            (Self::Orange | Self::None, true) => Rgba::hex(0xc25e1a, 1.0),
+        }
+    }
+
+    pub fn tint_rgb_hex(self, is_light: bool) -> u32 {
+        match (self, is_light) {
+            (Self::Yellow, false) => 0xf2c14e,
+            (Self::Yellow, true) => 0xd99b16,
+            (Self::Red, false) => 0xeb4840,
+            (Self::Red, true) => 0xd93829,
+            (Self::Orange | Self::None, false) => 0xf58634,
+            (Self::Orange | Self::None, true) => 0xe06c24,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RegionStatus {
     pub region_id: &'static str,
     pub level: AlertLevel,
+    pub nearby_threat: NearbyThreatKind,
     pub nearby_regions: Vec<&'static str>,
     pub total_active: usize,
     pub duration_text: String,
@@ -372,6 +406,7 @@ impl RegionStatus {
         Self {
             region_id,
             level: AlertLevel::Error,
+            nearby_threat: NearbyThreatKind::None,
             nearby_regions: Vec::new(),
             total_active: 0,
             duration_text: String::new(),
@@ -408,6 +443,7 @@ pub fn evaluate_region_status(
         return RegionStatus {
             region_id: rid,
             level: AlertLevel::Error,
+            nearby_threat: NearbyThreatKind::None,
             nearby_regions: Vec::new(),
             total_active: 0,
             duration_text: String::new(),
@@ -439,9 +475,35 @@ pub fn evaluate_region_status(
         TerritoryAlertState::NoData => AlertLevel::NoData,
     };
 
+    let nearby_threat = if own_state == TerritoryAlertState::Clear && !nearby.is_empty() {
+        let mut has_red = false;
+        let mut has_orange = false;
+        let mut has_yellow = false;
+        for &nid in &nearby {
+            match snap.state_for_widget_id(nid) {
+                TerritoryAlertState::Alert => has_red = true,
+                TerritoryAlertState::PartialAlert => has_orange = true,
+                TerritoryAlertState::Warning => has_yellow = true,
+                _ => {}
+            }
+        }
+        if has_red {
+            NearbyThreatKind::Red
+        } else if has_orange {
+            NearbyThreatKind::Orange
+        } else if has_yellow {
+            NearbyThreatKind::Yellow
+        } else {
+            NearbyThreatKind::None
+        }
+    } else {
+        NearbyThreatKind::None
+    };
+
     RegionStatus {
         region_id: rid,
         level,
+        nearby_threat,
         nearby_regions: nearby,
         total_active,
         duration_text,

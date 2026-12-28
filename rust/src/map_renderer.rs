@@ -380,13 +380,13 @@ const DARK_PAL: MapPalette = MapPalette {
     calm: Rgba::hex(0x2a2a2d, 1.0),
     nb_calm: Rgba::hex(0x303034, 1.0),
     calm_border: Rgba::hex(0x424247, 1.0),
-    sel_calm: Rgba::hex(0x214135, 1.0),
-    sel_calm_border: Rgba::hex(0x56c288, 1.0),
+    sel_calm: Rgba::hex(0x143226, 1.0),
+    sel_calm_border: Rgba::hex(0x38a86f, 1.0),
     alert: Rgba::hex(0xb83932, 1.0),
     alert_border: Rgba::hex(0x6e221e, 1.0),
     alert_sel: Rgba::hex(0xd9443b, 1.0),
     alert_sel_border: Rgba::hex(0xffd6d3, 1.0),
-    nearby_border: Rgba::hex(0xb77cff, 1.0),
+    nearby_border: Rgba::hex(0xf29346, 1.0),
     marker_calm: Rgba::hex(0x6b7280, 1.0),
     label_calm: Rgba::u8(220, 224, 230, 175),
     label_sel: Rgba::hex(0xffffff, 1.0),
@@ -407,13 +407,13 @@ const LIGHT_PAL: MapPalette = MapPalette {
     calm: Rgba::hex(0xdce1e8, 1.0),
     nb_calm: Rgba::hex(0xcfd6df, 1.0),
     calm_border: Rgba::hex(0xb4bcc8, 1.0),
-    sel_calm: Rgba::hex(0xccead9, 1.0),
+    sel_calm: Rgba::hex(0xb2dfc5, 1.0),
     sel_calm_border: Rgba::hex(0x137333, 1.0),
     alert: Rgba::hex(0xd93829, 1.0),
     alert_border: Rgba::hex(0x9e2419, 1.0),
     alert_sel: Rgba::hex(0xc42b1c, 1.0),
     alert_sel_border: Rgba::hex(0xffffff, 1.0),
-    nearby_border: Rgba::hex(0x7c3aed, 1.0),
+    nearby_border: Rgba::hex(0xc25e1a, 1.0),
     marker_calm: Rgba::hex(0x6b7280, 1.0),
     label_calm: Rgba::u8(38, 42, 49, 195),
     label_sel: Rgba::hex(0x111827, 1.0),
@@ -468,10 +468,10 @@ pub const DARK_MULTILEVEL_PAL: MultiLevelPalette = MultiLevelPalette {
     bg: Rgba::hex(0x151517, 1.0),
     clear_fill: Rgba::hex(0x2a2a2d, 1.0),
     clear_border: Rgba::hex(0x424247, 1.0),
-    clear_sel_fill: Rgba::hex(0x214135, 1.0),
-    clear_sel_border: Rgba::hex(0x56c288, 1.0),
-    nearby_fill: Rgba::hex(0x412d66, 1.0),
-    nearby_border: Rgba::hex(0xb77cff, 1.0),
+    clear_sel_fill: Rgba::hex(0x143226, 1.0),
+    clear_sel_border: Rgba::hex(0x38a86f, 1.0),
+    nearby_fill: Rgba::hex(0x215d46, 1.0),
+    nearby_border: Rgba::hex(0xf29346, 1.0),
     warning_fill: Rgba::hex(0x6e5a1e, 1.0),
     warning_border: Rgba::hex(0xf2c14e, 1.0),
     partial_alert_fill: Rgba::hex(0x96472c, 1.0),
@@ -484,8 +484,8 @@ pub const DARK_MULTILEVEL_PAL: MultiLevelPalette = MultiLevelPalette {
     uncertain_border: Rgba::hex(0xf472b6, 1.0),
     no_data_fill: Rgba::hex(0x1f2024, 1.0),
     no_data_border: Rgba::hex(0x34363d, 1.0),
-    sel_district_fill: Rgba::u8(56, 189, 248, 42),
-    sel_district_border: Rgba::hex(0x38bdf8, 1.0),
+    sel_district_fill: Rgba::u8(10, 38, 28, 108),
+    sel_district_border: Rgba::hex(0x2dd4bf, 1.0),
     hover_border: Rgba::u8(243, 243, 243, 235),
     oblast_overlay_border: Rgba::u8(255, 255, 255, 118),
     district_overlay_border: Rgba::u8(255, 255, 255, 68),
@@ -502,10 +502,10 @@ pub const LIGHT_MULTILEVEL_PAL: MultiLevelPalette = MultiLevelPalette {
     bg: Rgba::hex(0xeceff4, 1.0),
     clear_fill: Rgba::hex(0xdce1e8, 1.0),
     clear_border: Rgba::hex(0xb4bcc8, 1.0),
-    clear_sel_fill: Rgba::hex(0xccead9, 1.0),
+    clear_sel_fill: Rgba::hex(0xb2dfc5, 1.0),
     clear_sel_border: Rgba::hex(0x137333, 1.0),
-    nearby_fill: Rgba::hex(0xe9ddff, 1.0),
-    nearby_border: Rgba::hex(0x7c3aed, 1.0),
+    nearby_fill: Rgba::hex(0xc2edd4, 1.0),
+    nearby_border: Rgba::hex(0xc25e1a, 1.0),
     warning_fill: Rgba::hex(0xf5e2a8, 1.0),
     warning_border: Rgba::hex(0xb7791f, 1.0),
     partial_alert_fill: Rgba::hex(0xe07b42, 1.0),
@@ -518,8 +518,8 @@ pub const LIGHT_MULTILEVEL_PAL: MultiLevelPalette = MultiLevelPalette {
     uncertain_border: Rgba::hex(0xbe185d, 1.0),
     no_data_fill: Rgba::hex(0xcfd5de, 1.0),
     no_data_border: Rgba::hex(0xadb6c4, 1.0),
-    sel_district_fill: Rgba::u8(3, 105, 161, 36),
-    sel_district_border: Rgba::hex(0x0369a1, 1.0),
+    sel_district_fill: Rgba::u8(19, 115, 51, 46),
+    sel_district_border: Rgba::hex(0x0f766e, 1.0),
     hover_border: Rgba::hex(0x171717, 1.0),
     oblast_overlay_border: Rgba::u8(15, 23, 42, 118),
     district_overlay_border: Rgba::u8(15, 23, 42, 62),
@@ -2551,34 +2551,175 @@ pub fn draw_multilevel_map(
         }
     }
 
-    // --- 2. Priority oblast border highlights (neighbor alerts + selected oblast) ---
+    // --- 2. Translucent severity-adaptive gradient over brighter green for Nearby + priority borders ---
+    let mut nearby_kind = crate::api::NearbyThreatKind::None;
+    let mut nb_sum_lon = 0.0f64;
+    let mut nb_sum_lat = 0.0f64;
+    let mut nb_threat_cnt = 0usize;
     if sel_oblast_is_calm {
-        set_col(&border_brush, pal.nearby_border);
+        for f in &data.oblasts {
+            if f.is_special_city() || !is_neighbor_oblast(f) {
+                continue;
+            }
+            let st = resolve_territory_status(f, statuses);
+            match st {
+                TerritoryStatus::Alert => {
+                    nearby_kind = crate::api::NearbyThreatKind::Red;
+                    nb_sum_lon += f.centroid.0;
+                    nb_sum_lat += f.centroid.1;
+                    nb_threat_cnt += 1;
+                }
+                TerritoryStatus::PartialAlert => {
+                    if nearby_kind != crate::api::NearbyThreatKind::Red {
+                        nearby_kind = crate::api::NearbyThreatKind::Orange;
+                    }
+                    nb_sum_lon += f.centroid.0;
+                    nb_sum_lat += f.centroid.1;
+                    nb_threat_cnt += 1;
+                }
+                TerritoryStatus::Warning => {
+                    if nearby_kind == crate::api::NearbyThreatKind::None {
+                        nearby_kind = crate::api::NearbyThreatKind::Yellow;
+                    }
+                    nb_sum_lon += f.centroid.0;
+                    nb_sum_lat += f.centroid.1;
+                    nb_threat_cnt += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut nearby_grad_axis: Option<(windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F, windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F)> = None;
+    if sel_oblast_status == TerritoryStatus::Nearby && nearby_kind != crate::api::NearbyThreatKind::None {
+        if let Some(sel_obl) = sel_oblast_feat {
+            if sel_obl.bbox.intersects(&vis) {
+                let (x0, y1) = proj.project(sel_obl.bbox.min_lon, sel_obl.bbox.min_lat);
+                let (x1, y0) = proj.project(sel_obl.bbox.max_lon, sel_obl.bbox.max_lat);
+                let cx = (x0 + x1) * 0.5;
+                let cy = (y0 + y1) * 0.5;
+                let half_w = ((x1 - x0).abs() * 0.5).max(8.0);
+                let half_h = ((y1 - y0).abs() * 0.5).max(8.0);
+                let (mut dx, mut dy) = if nb_threat_cnt > 0 {
+                    let (nx, ny) = proj.project(
+                        nb_sum_lon / nb_threat_cnt as f64,
+                        nb_sum_lat / nb_threat_cnt as f64,
+                    );
+                    (nx - cx, ny - cy)
+                } else {
+                    (1.0f32, -1.0f32)
+                };
+                let len = (dx * dx + dy * dy).sqrt();
+                if len < 1e-3 {
+                    dx = 0.7071;
+                    dy = -0.7071;
+                } else {
+                    dx /= len;
+                    dy /= len;
+                }
+                let span = (dx.abs() * half_w + dy.abs() * half_h).max(12.0);
+                let start = pt(cx + dx * span, cy + dy * span);
+                let end = pt(cx - dx * span * 0.45, cy - dy * span * 0.45);
+                nearby_grad_axis = Some((start, end));
+                let (hex, a0, a1) = match (nearby_kind, opts.light_mode) {
+                    (crate::api::NearbyThreatKind::Yellow, false) => (0xf2c14e, 0.36, 0.0),
+                    (crate::api::NearbyThreatKind::Yellow, true) => (0xd99b16, 0.31, 0.0),
+                    (crate::api::NearbyThreatKind::Red, false) => (0xeb4840, 0.39, 0.0),
+                    (crate::api::NearbyThreatKind::Red, true) => (0xd93829, 0.33, 0.0),
+                    (_, false) => (0xf58634, 0.39, 0.0),
+                    (_, true) => (0xe06c24, 0.33, 0.0),
+                };
+                if let Some(grad_brush) = d2d.linear_gradient_brush(
+                    start,
+                    end,
+                    Rgba::hex(hex, a0),
+                    Rgba::hex(hex, a1),
+                ) {
+                    for poly in &sel_obl.polygons {
+                        let ext = project_ring_thinned(&poly.exterior, &proj, 0.75);
+                        if ext.len() < 3 {
+                            continue;
+                        }
+                        let holes: Vec<Vec<(f32, f32)>> = poly
+                            .holes
+                            .iter()
+                            .map(|h| project_ring_thinned(h, &proj, 0.75))
+                            .filter(|h| h.len() >= 3)
+                            .collect();
+                        if let Some(g) = d2d.build_polygon_with_holes(&ext, &holes) {
+                            unsafe {
+                                d2d.dc_rt.FillGeometry(&g, &grad_brush, None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if sel_oblast_is_calm {
         for f in &data.oblasts {
             if f.is_special_city() || !f.bbox.intersects(&vis) || !is_neighbor_oblast(f) {
                 continue;
             }
             let st = resolve_territory_status(f, statuses);
-            if matches!(
-                st,
-                TerritoryStatus::Alert | TerritoryStatus::PartialAlert | TerritoryStatus::Warning
-            ) {
-                draw_feature_fill_and_stroke(d2d, f, &proj, 0.75, &fill_brush, &border_brush, 1.6, false, true);
-            }
+            let nb_col = match st {
+                TerritoryStatus::Alert => crate::api::NearbyThreatKind::Red.accent_color(opts.light_mode),
+                TerritoryStatus::PartialAlert => crate::api::NearbyThreatKind::Orange.accent_color(opts.light_mode),
+                TerritoryStatus::Warning => crate::api::NearbyThreatKind::Yellow.accent_color(opts.light_mode),
+                _ => continue,
+            };
+            set_col(&border_brush, nb_col);
+            draw_feature_fill_and_stroke(d2d, f, &proj, 0.75, &fill_brush, &border_brush, 1.6, false, true);
         }
     }
     if let Some(sel_obl) = sel_oblast_feat {
         if sel_obl.bbox.intersects(&vis) {
-            let col = match sel_oblast_status {
-                TerritoryStatus::Alert | TerritoryStatus::PartialAlert => pal.alert_sel_border,
-                TerritoryStatus::Warning => pal.warning_border,
-                TerritoryStatus::Nearby => pal.nearby_border,
-                TerritoryStatus::Uncertain => pal.uncertain_border,
-                TerritoryStatus::Clear => pal.clear_sel_border,
-                TerritoryStatus::NoData => pal.no_data_border,
-            };
-            set_col(&border_brush, col);
-            draw_feature_fill_and_stroke(d2d, sel_obl, &proj, 0.75, &fill_brush, &border_brush, 2.0, false, true);
+            if sel_oblast_status == TerritoryStatus::Nearby {
+                if let Some((start, end)) = nearby_grad_axis {
+                    if let Some(grad_b) = d2d.linear_gradient_brush(
+                        start,
+                        end,
+                        nearby_kind.accent_color(opts.light_mode),
+                        pal.clear_sel_border,
+                    ) {
+                        for poly in &sel_obl.polygons {
+                            let ext = project_ring_thinned(&poly.exterior, &proj, 0.75);
+                            if ext.len() < 3 {
+                                continue;
+                            }
+                            let holes: Vec<Vec<(f32, f32)>> = poly
+                                .holes
+                                .iter()
+                                .map(|h| project_ring_thinned(h, &proj, 0.75))
+                                .filter(|h| h.len() >= 3)
+                                .collect();
+                            if let Some(g) = d2d.build_polygon_with_holes(&ext, &holes) {
+                                unsafe {
+                                    d2d.dc_rt.DrawGeometry(&g, &grad_b, 2.0, Some(&d2d.round_stroke));
+                                }
+                            }
+                        }
+                    } else {
+                        set_col(&border_brush, pal.clear_sel_border);
+                        draw_feature_fill_and_stroke(d2d, sel_obl, &proj, 0.75, &fill_brush, &border_brush, 2.0, false, true);
+                    }
+                } else {
+                    set_col(&border_brush, pal.clear_sel_border);
+                    draw_feature_fill_and_stroke(d2d, sel_obl, &proj, 0.75, &fill_brush, &border_brush, 2.0, false, true);
+                }
+            } else {
+                let col = match sel_oblast_status {
+                    TerritoryStatus::Alert | TerritoryStatus::PartialAlert => pal.alert_sel_border,
+                    TerritoryStatus::Warning => pal.warning_border,
+                    TerritoryStatus::Nearby => unreachable!(),
+                    TerritoryStatus::Uncertain => pal.uncertain_border,
+                    TerritoryStatus::Clear => pal.clear_sel_border,
+                    TerritoryStatus::NoData => pal.no_data_border,
+                };
+                set_col(&border_brush, col);
+                draw_feature_fill_and_stroke(d2d, sel_obl, &proj, 0.75, &fill_brush, &border_brush, 2.0, false, true);
+            }
         }
     }
 
@@ -3019,7 +3160,7 @@ pub fn draw_ukraine_map(
             } else if is_neighbor && is_alert && !sel_alert {
                 (
                     mini_alert_fill,
-                    if light_mode { Rgba::hex(0x7c3aed, 1.0) } else { Rgba::hex(0xb77cff, 1.0) },
+                    if light_mode { Rgba::hex(0xc25e1a, 1.0) } else { Rgba::hex(0xf29346, 1.0) },
                     0.7,
                 )
             } else if is_alert {

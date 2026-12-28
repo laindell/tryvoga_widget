@@ -17,7 +17,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
-use crate::api::{format_duration_lang, AlertLevel, RegionStatus, SimpleDateTime};
+use crate::api::{format_duration_lang, AlertLevel, NearbyThreatKind, RegionStatus, SimpleDateTime};
 use crate::background_sync::ProviderProbeStatus;
 use crate::config::{get_shelters_path, WidgetConfig};
 use crate::d2d::{pt, rectf, D2dContext, LayeredSurface};
@@ -35,7 +35,7 @@ use crate::taskbar::LogRect;
 use crate::theme_sync::{resolve_popup_surface, PopupSurface, Rgba, TaskbarAppearance};
 use crate::threat_categories::{ThreatCategoryId, ThreatCategoryRegistry};
 use crate::ubilling_provider::UbillingSource;
-use crate::wash::{generate_wash_bgra, wash_grid_size};
+use crate::wash::{generate_wash_bgra_with_nearby, wash_grid_size};
 
 pub const POPUP_WIDTH: i32 = 690;
 pub const POPUP_HEIGHT: i32 = 524;
@@ -556,7 +556,7 @@ pub struct PopupState {
     pub shelters: Vec<ShelterPoint>,
     shelters_loaded: bool,
     pub surface: LayeredSurface,
-    wash_key: Option<(AlertLevel, u32, u32, bool)>,
+    wash_key: Option<(AlertLevel, NearbyThreatKind, u32, u32, bool)>,
     wash_bgra: Option<Vec<u8>>,
     wash_grid: (u32, u32),
 }
@@ -772,13 +772,13 @@ impl PopupState {
         changed
     }
 
-    fn ensure_wash_bitmap(&mut self, d2d: &D2dContext, level: AlertLevel, w: u32, h: u32, is_light: bool) -> Option<ID2D1Bitmap> {
+    fn ensure_wash_bitmap(&mut self, d2d: &D2dContext, level: AlertLevel, nearby_kind: NearbyThreatKind, w: u32, h: u32, is_light: bool) -> Option<ID2D1Bitmap> {
         if matches!(level, AlertLevel::Error | AlertLevel::NoData | AlertLevel::Uncertain) {
             return None;
         }
-        let key = (level, w, h, is_light);
+        let key = (level, nearby_kind, w, h, is_light);
         if self.wash_key != Some(key) {
-            self.wash_bgra = generate_wash_bgra(level, w, h, is_light);
+            self.wash_bgra = generate_wash_bgra_with_nearby(level, nearby_kind, w, h, is_light);
             self.wash_grid = wash_grid_size(w, h);
             self.wash_key = Some(key);
         }
@@ -834,7 +834,7 @@ impl PopupState {
         }
         let surf: PopupSurface = resolve_popup_surface(&cfg.popup_theme, appearance);
         let light = surf.is_light;
-        let wash_bmp = self.ensure_wash_bitmap(d2d, status.level, lay.w as u32, lay.h as u32, light);
+        let wash_bmp = self.ensure_wash_bitmap(d2d, status.level, status.nearby_threat, lay.w as u32, lay.h as u32, light);
 
         if !self.surface.begin_draw(d2d, dpr) {
             return;
@@ -926,7 +926,7 @@ impl PopupState {
                 (
                     if en { "Alert Nearby" } else { "Тривога поруч" },
                     format!("{reg_name}  ·  {prefix}: {joined}"),
-                    if light { Rgba::hex(0x7c3aed, 1.0) } else { Rgba::hex(0xc49bff, 1.0) },
+                    status.nearby_threat.accent_color(light),
                 )
             }
             AlertLevel::Clear => (
@@ -1053,9 +1053,9 @@ impl PopupState {
             let mut lx = 18.0;
             let max_lx = lay.feed_btn.left - 8.0;
             let items: &[(u32, &str, f32)] = if en {
-                &[(0xd9443b, "Alert", 36.0), (0xf2c14e, "Yellow", 40.0), (0xb77cff, "Nearby", 44.0), (0x56c288, "Yours", 38.0), (0x52525b, "Clear", 34.0)]
+                &[(0xd9443b, "Alert", 36.0), (0xf2c14e, "Yellow", 40.0), (0xf29346, "Nearby", 44.0), (0x38a86f, "Yours", 38.0), (0x52525b, "Clear", 34.0)]
             } else {
-                &[(0xd9443b, "Тривога", 48.0), (0xf2c14e, "Жовтий", 44.0), (0xb77cff, "Поруч", 40.0), (0x56c288, "Ваш", 28.0), (0x52525b, "Тихо", 34.0)]
+                &[(0xd9443b, "Тривога", 48.0), (0xf2c14e, "Жовтий", 44.0), (0xf29346, "Поруч", 40.0), (0x38a86f, "Ваш", 28.0), (0x52525b, "Тихо", 34.0)]
             };
             for &(dot_hex, txt, tw) in items {
                 if lx + 14.0 + tw > max_lx {
@@ -1658,7 +1658,7 @@ impl PopupState {
                 (0xb83932, "Alert"),
                 (0x96472c, "Partial"),
                 (0xf2c14e, "Yellow"),
-                (0xb77cff, "Nearby"),
+                (0xf29346, "Nearby"),
                 (0xf472b6, "Conflict"),
                 (0x4b5563, "No data"),
                 (0x2a2a2d, "Clear"),
@@ -1668,7 +1668,7 @@ impl PopupState {
                 (0xb83932, "Тривога"),
                 (0x96472c, "Район/Част."),
                 (0xf2c14e, "Жовтий"),
-                (0xb77cff, "Поруч"),
+                (0xf29346, "Поруч"),
                 (0xf472b6, "Конфлікт"),
                 (0x4b5563, "Немає"),
                 (0x2a2a2d, "Тихо"),

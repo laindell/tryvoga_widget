@@ -440,7 +440,7 @@ pub fn create_notification_badge_icon(level: AlertLevel) -> Option<HICON> {
     let (bg_hex, rim_hex) = match level {
         AlertLevel::Alert => (0xd93829u32, 0xff7b72u32),
         AlertLevel::Warning => (0xc98a12u32, 0xf5c451u32),
-        AlertLevel::Nearby => (0x7c3aedu32, 0xc49bffu32),
+        AlertLevel::Nearby => (0x2b7a53u32, 0xf29346u32),
         AlertLevel::Clear => (0x198754u32, 0x56c288u32),
         AlertLevel::Uncertain => (0xbe185du32, 0xf472b6u32),
         AlertLevel::Error | AlertLevel::NoData => (0x4b5563u32, 0x9ca3afu32),
@@ -601,7 +601,7 @@ pub fn create_tray_status_icon(level: AlertLevel) -> Option<HICON> {
     let (dot_hex, map_hex, border_hex, wash_hex) = match level {
         AlertLevel::Alert => (0xff5a52u32, 0xffd6d3u32, 0xd93829u32, 0xb83932u32),
         AlertLevel::Warning => (0xf2c14eu32, 0xfff3c4u32, 0xc98a12u32, 0xa17218u32),
-        AlertLevel::Nearby => (0xb77cffu32, 0xede3ffu32, 0x7c3aedu32, 0x6d35b8u32),
+        AlertLevel::Nearby => (0xf29346u32, 0xc6ecd5u32, 0x38a86fu32, 0x1f5440u32),
         AlertLevel::Uncertain => (0xf472b6u32, 0xfce7f3u32, 0xbe185du32, 0x9d174du32),
         AlertLevel::Clear => (0x56c288u32, 0xe5e7ebu32, 0x2f8f5bu32, 0x1e6b43u32),
         AlertLevel::NoData | AlertLevel::Error => (0x85858bu32, 0xcbd5e1u32, 0x52525bu32, 0x3f3f46u32),
@@ -861,6 +861,7 @@ mod tests {
         let err_status = RegionStatus {
             region_id: "rivne",
             level: AlertLevel::Error,
+            nearby_threat: crate::api::NearbyThreatKind::None,
             nearby_regions: vec![],
             total_active: 0,
             duration_text: String::new(),
@@ -882,6 +883,7 @@ mod tests {
         let alert_status = RegionStatus {
             region_id: "rivne",
             level: AlertLevel::Alert,
+            nearby_threat: crate::api::NearbyThreatKind::None,
             nearby_regions: vec![],
             total_active: 1,
             duration_text: String::new(),

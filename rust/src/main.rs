@@ -2323,6 +2323,43 @@ mod tests {
     }
 
     #[test]
+    fn test_nearby_wash_halfway_fade_to_green() {
+        use crate::api::NearbyThreatKind;
+        use crate::wash::generate_wash_bgra_with_nearby;
+
+        let (gw, gh) = wash_grid_size(690, 524);
+        let wn = generate_wash_bgra_with_nearby(
+            AlertLevel::Nearby,
+            NearbyThreatKind::Red,
+            690,
+            524,
+            false,
+        )
+        .unwrap();
+        let px_at = |u: f32, v: f32| {
+            let x = (u * (gw - 1) as f32).round() as u32;
+            let y = (v * (gh - 1) as f32).round() as u32;
+            let i = ((y * gw + x) * 4) as usize;
+            (wn[i + 2], wn[i + 1], wn[i], wn[i + 3]) // premul (R, G, B, A)
+        };
+
+        // Near bottom-left (s < 0.2): warm red tint blended over emerald green
+        let (r0, g0, _b0, a0) = px_at(0.08, 0.92);
+        assert!(a0 > 40, "expected visible bottom-left wash alpha, got {a0}");
+        assert!(r0 > 0 && r0 > g0 / 2, "expected warm tint near bottom-left: R={r0}, G={g0}, A={a0}");
+
+        // Past halfway along stroke (u=0.48, v=0.62 -> s ~ 0.61 > 0.45): pure emerald green
+        let (r1, g1, _b1, a1) = px_at(0.48, 0.62);
+        assert!(a1 > 20, "expected visible mid-stroke wash alpha, got {a1}");
+        let unpremul_r1 = (r1 as u32) * 255 / (a1 as u32);
+        let unpremul_g1 = (g1 as u32) * 255 / (a1 as u32);
+        assert!(
+            unpremul_g1 > unpremul_r1 + 90 && unpremul_r1 < 75 && unpremul_g1 > 150,
+            "expected pure emerald green past halfway: R={r1}, G={g1}, A={a1} (unpremul R={unpremul_r1}, G={unpremul_g1})"
+        );
+    }
+
+    #[test]
     fn test_english_localization_and_duration() {
         use crate::api::format_duration_lang;
         let now = SimpleDateTime { year: 2026, month: 12, day: 27, hour: 20, minute: 0, second: 0 };
