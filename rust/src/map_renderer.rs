@@ -1023,6 +1023,12 @@ impl MultiLevelMapData {
         self.loaded_levels[level.index()]
     }
 
+    pub fn contains_ukraine_point(&self, lon: f64, lat: f64) -> bool {
+        self.oblasts.iter().any(|f| {
+            f.bbox.contains(lon, lat) && f.polygons.iter().any(|p| p.contains_point(lon, lat))
+        })
+    }
+
     pub fn total_vertices(&self, level: AdminLevel) -> usize {
         self.features_for_level(level)
             .iter()
@@ -1902,13 +1908,121 @@ pub struct ShelterPoint {
     pub lon: f64,
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+fn non_empty_str_prop(props: &serde_json::Value, keys: &[&str]) -> String {
+    for &k in keys {
+        if let Some(s) = props.get(k).and_then(|v| v.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 pub fn load_local_shelters(path: &Path) -> Vec<ShelterPoint> {
     let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
     };
-    serde_json::from_str::<Vec<ShelterPoint>>(&raw).unwrap_or_default()
+    if let Ok(pts) = serde_json::from_str::<Vec<ShelterPoint>>(&raw) {
+        return pts
+            .into_iter()
+            .filter(|p| {
+                p.lat.is_finite()
+                    && p.lon.is_finite()
+                    && (-90.0..=90.0).contains(&p.lat)
+                    && (-180.0..=180.0).contains(&p.lon)
+            })
+            .collect();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    if val.get("type").and_then(|v| v.as_str()) != Some("FeatureCollection") {
+        return Vec::new();
+    }
+    let Some(features) = val.get("features").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(features.len());
+    for feat in features {
+        let Some(geom) = feat.get("geometry") else {
+            continue;
+        };
+        if geom.get("type").and_then(|v| v.as_str()) != Some("Point") {
+            continue;
+        }
+        let Some(coords) = geom.get("coordinates").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if coords.len() < 2 {
+            continue;
+        }
+        let (Some(lon), Some(lat)) = (coords[0].as_f64(), coords[1].as_f64()) else {
+            continue;
+        };
+        if !lat.is_finite()
+            || !lon.is_finite()
+            || !(-90.0..=90.0).contains(&lat)
+            || !(-180.0..=180.0).contains(&lon)
+        {
+            continue;
+        }
+        let props = feat.get("properties").unwrap_or(&serde_json::Value::Null);
+        let name = non_empty_str_prop(props, &["name", "name:uk", "title", "Назва"]);
+        let mut address = non_empty_str_prop(props, &["address", "addr:full", "Адреса"]);
+        if address.is_empty() {
+            let mut parts = Vec::new();
+            let city = non_empty_str_prop(props, &["addr:city"]);
+            let street = non_empty_str_prop(props, &["addr:street"]);
+            let house = non_empty_str_prop(props, &["addr:housenumber"]);
+            if !city.is_empty() {
+                parts.push(city);
+            }
+            if !street.is_empty() {
+                parts.push(street);
+            }
+            if !house.is_empty() {
+                parts.push(house);
+            }
+            address = parts.join(", ");
+        }
+        out.push(ShelterPoint {
+            lat,
+            lon,
+            name,
+            address,
+            source: String::new(),
+        });
+    }
+    out
+}
+
+pub fn hit_test_shelter<'a>(
+    shelters: &'a [ShelterPoint],
+    px: f32,
+    py: f32,
+    proj: &MapProjection,
+    radius_px: f32,
+) -> Option<&'a ShelterPoint> {
+    let mut best: Option<(f32, &'a ShelterPoint)> = None;
+    let max_d2 = radius_px * radius_px;
+    for sh in shelters {
+        let (sx, sy) = proj.project(sh.lon, sh.lat);
+        let dx = sx - px;
+        let dy = sy - py;
+        let d2 = dx * dx + dy * dy;
+        if d2 <= max_d2 && best.map(|(bd2, _)| d2 < bd2).unwrap_or(true) {
+            best = Some((d2, sh));
+        }
+    }
+    best.map(|(_, sh)| sh)
 }
 
 /// Renders administrative territory overlays (Home marker, confirmed event badges, optional shelters).
@@ -1938,27 +2052,61 @@ pub fn draw_map_overlays(
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     );
 
-    // 1. Optional verified local shelters
+    // 1. Optional verified local shelters (screen-space thinned + scale-aware crisp icon)
     if show_shelters && !shelters.is_empty() {
-        let sb = d2d.brush(if light_mode {
-            Rgba::hex(0x0284c7, 0.92)
+        let fill_col = if light_mode {
+            Rgba::hex(0x0284c7, 0.94)
         } else {
-            Rgba::hex(0x38bdf8, 0.92)
-        });
-        let ring = d2d.brush(if light_mode {
+            Rgba::hex(0x38bdf8, 0.94)
+        };
+        let border_col = if light_mode {
             Rgba::hex(0xffffff, 0.95)
         } else {
             Rgba::hex(0x0f172a, 0.95)
-        });
+        };
+        let cell_px = if proj.zoom < 2.2 {
+            6.0
+        } else if proj.zoom < 4.5 {
+            8.0
+        } else {
+            5.0
+        };
+        let detailed = proj.zoom >= 2.2;
+        let sb = d2d.brush(fill_col);
+        let ring = d2d.brush(border_col);
+        let cross_b = d2d.brush(Rgba::hex(0xffffff, 0.96));
+        let mut seen_cells: HashSet<(i32, i32)> = HashSet::new();
         for sh in shelters {
             let (sx, sy) = proj.project(sh.lon, sh.lat);
-            if sx < rect.left || sx > rect.right || sy < rect.top || sy > rect.bottom {
+            if sx < rect.left - 6.0 || sx > rect.right + 6.0 || sy < rect.top - 6.0 || sy > rect.bottom + 6.0 {
                 continue;
             }
-            unsafe {
-                let r = rectf(sx - 3.5, sy - 3.5, 7.0, 7.0);
-                d2d.dc_rt.FillRectangle(&r, &sb);
-                d2d.dc_rt.DrawRectangle(&r, &ring, 0.9, None);
+            let key = ((sx / cell_px).floor() as i32, (sy / cell_px).floor() as i32);
+            if !seen_cells.insert(key) {
+                continue;
+            }
+            if detailed {
+                let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                    rect: rectf(sx - 4.0, sy - 4.0, 8.0, 8.0),
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                };
+                unsafe {
+                    d2d.dc_rt.FillRoundedRectangle(&rr, &sb);
+                    d2d.dc_rt.DrawRoundedRectangle(&rr, &ring, 1.0, None);
+                    d2d.dc_rt.DrawLine(pt(sx - 1.2, sy), pt(sx + 1.2, sy), &cross_b, 1.1, Some(&d2d.round_stroke));
+                    d2d.dc_rt.DrawLine(pt(sx, sy - 1.2), pt(sx, sy + 1.2), &cross_b, 1.1, Some(&d2d.round_stroke));
+                }
+            } else {
+                let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                    rect: rectf(sx - 2.25, sy - 2.25, 4.5, 4.5),
+                    radiusX: 1.2,
+                    radiusY: 1.2,
+                };
+                unsafe {
+                    d2d.dc_rt.FillRoundedRectangle(&rr, &sb);
+                    d2d.dc_rt.DrawRoundedRectangle(&rr, &ring, 0.7, None);
+                }
             }
         }
     }
@@ -3821,7 +3969,7 @@ mod tests {
                 intercepted_recent: true,
             },
         ];
-        let shelters = vec![ShelterPoint { lat: 49.5, lon: 29.0, name: "Shelter".to_string() }];
+        let shelters = vec![ShelterPoint { lat: 49.5, lon: 29.0, name: "Shelter".to_string(), address: String::new(), source: String::new() }];
 
         for dpr in [1.0f32, 1.25f32, 1.5f32] {
             let pw = (320.0 * dpr).round() as i32;
@@ -3859,6 +4007,82 @@ mod tests {
         unsafe { let _ = d2d.dc_rt.EndDraw(None, None); }
         let px_d2 = surf.copy_bgra_pixels().unwrap();
         assert_ne!(px_d1, px_d2, "home marker must track the selected district");
+    }
+
+    #[test]
+    fn test_load_local_shelters_json_geojson_and_real_geodata() {
+        let tmp = std::env::temp_dir();
+        let p_arr = tmp.join("tryvoga_test_shelters_arr.json");
+        let arr_json = r#"[
+            {"lat": 50.45, "lon": 30.52, "name": "Test A", "address": "Kyiv, Main 1"},
+            {"lat": 999.0, "lon": 30.52, "name": "Bad"}
+        ]"#;
+        fs::write(&p_arr, arr_json).unwrap();
+        let loaded_arr = load_local_shelters(&p_arr);
+        let _ = fs::remove_file(&p_arr);
+        assert_eq!(loaded_arr.len(), 1);
+        assert_eq!(loaded_arr[0].name, "Test A");
+        assert_eq!(loaded_arr[0].address, "Kyiv, Main 1");
+
+        let p_geo = tmp.join("tryvoga_test_shelters_geo.geojson");
+        let geo_json = r#"{
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [26.25, 50.62]},
+                    "properties": {"name": "Укриття №1", "addr:city": "Рівне", "addr:street": "Соборна", "addr:housenumber": "10"}
+                },
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [200.0, 50.0]},
+                    "properties": {"name": "Invalid"}
+                }
+            ]
+        }"#;
+        fs::write(&p_geo, geo_json).unwrap();
+        let loaded_geo = load_local_shelters(&p_geo);
+        let _ = fs::remove_file(&p_geo);
+        assert_eq!(loaded_geo.len(), 1);
+        assert_eq!(loaded_geo[0].name, "Укриття №1");
+        assert_eq!(loaded_geo[0].address, "Рівне, Соборна, 10");
+
+        let rect = rectf(0.0, 0.0, 640.0, 400.0);
+        let proj = MapProjection::from_bounds(GeoBBox::new(22.0, 44.0, 40.5, 52.5), rect, 4.0, false, 1.0, 0.0, 0.0);
+        let (sx, sy) = proj.project(26.25, 50.62);
+        assert!(hit_test_shelter(&loaded_geo, sx + 3.0, sy - 2.0, &proj, 9.0).is_some());
+        assert!(hit_test_shelter(&loaded_geo, sx + 40.0, sy + 40.0, &proj, 9.0).is_none());
+
+        if let Some(dir) = MultiLevelMapData::discover_geodata_dir() {
+            let p_real = dir.join("shelters.json");
+            if p_real.is_file() {
+                let real = load_local_shelters(&p_real);
+                let (t1, t2, _t3) = DEFAULT_SIMPLIFY_TOLERANCES;
+                let mut data = MultiLevelMapData::new();
+                let _ = data.load_unified_oblasts_and_districts(
+                    &dir.join("oblasts.geojson"),
+                    &dir.join("districts.geojson"),
+                    (t1, t2),
+                );
+                assert!(data.contains_ukraine_point(30.52, 50.45), "Kyiv must be inside Ukraine");
+                assert!(!data.contains_ukraine_point(26.25, 47.65), "Suceava (Romania) must be outside Ukraine");
+                let outside: Vec<&ShelterPoint> = real
+                    .iter()
+                    .filter(|sh| !data.contains_ukraine_point(sh.lon, sh.lat))
+                    .collect();
+                assert!(
+                    outside.is_empty(),
+                    "found {} shelters outside Ukraine borders (first: {:?})",
+                    outside.len(),
+                    outside.first()
+                );
+                assert!(
+                    !real.iter().any(|sh| sh.name.contains("Гђ") || sh.address.contains("Гђ")),
+                    "found UTF-8 mojibake in shelters.json"
+                );
+                assert!(real.len() >= 100, "expected >=100 verified Ukrainian shelters, got {}", real.len());
+            }
+        }
     }
 
     #[test]

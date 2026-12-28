@@ -82,7 +82,7 @@ use ubilling_provider::UbillingSource;
 use ui_pill::PillRenderer;
 use ui_popup::{
     DropdownItem, PopupDropdown, PopupDropdownKind, PopupHit, PopupLayout, PopupState, PopupTab,
-    POPUP_HEIGHT, POPUP_WIDTH,
+    SettingsSection, POPUP_HEIGHT, POPUP_WIDTH,
 };
 
 const WM_ALERTS_READY: u32 = WM_APP + 1;
@@ -1542,7 +1542,11 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     }
                     return true;
                 }
-                if a.popup.active_tab == PopupTab::Settings && ctrl_down && vk == 0x56 /* 'V' */ {
+                if a.popup.active_tab == PopupTab::Settings
+                    && a.popup.settings_section == SettingsSection::Sources
+                    && ctrl_down
+                    && vk == 0x56 /* 'V' */
+                {
                     a.popup.token_editing = true;
                     append_clipboard_to_token_draft(&mut a.popup.token_draft);
                     render_popup(a);
@@ -1674,7 +1678,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     }
                     return;
                 }
-                let new_hit = lay.hit_test(x, y, a.popup.active_tab, a.popup.show_zoom_reset());
+                let new_hit = lay.hit_test(x, y, a.popup.active_tab, a.popup.settings_section, a.popup.show_zoom_reset());
                 let hit_changed = new_hit != a.popup.hover_hit;
                 a.popup.hover_hit = new_hit;
                 let has_dist_st = a
@@ -1739,7 +1743,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     render_popup(a);
                     return ClickOut::None;
                 }
-                let hit = lay.hit_test(x, y, a.popup.active_tab, a.popup.show_zoom_reset());
+                let hit = lay.hit_test(x, y, a.popup.active_tab, a.popup.settings_section, a.popup.show_zoom_reset());
                 if a.popup.token_editing
                     && !matches!(hit, PopupHit::TokenInput | PopupHit::TokenPaste | PopupHit::TokenClear)
                 {
@@ -1760,6 +1764,11 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     }
                     PopupHit::SettingsToggle => {
                         a.popup.toggle_tab(PopupTab::Settings);
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::SettingsSection(sec) => {
+                        a.popup.set_settings_section(sec);
                         render_popup(a);
                         ClickOut::None
                     }
