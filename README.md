@@ -16,15 +16,21 @@
 
 ## Скріншоти
 
-> Нижче наведено скріншоти основних режимів інтерфейсу (темна/світла теми, UA/EN та індикатор на панелі завдань).
-
-| Повітряна тривога (темна тема, червоний мазок) | Тривога поруч + налаштування (UA / EN) |
+| Карта тривог (темна тема, райони, цілі, градієнт «Поруч») | Налаштування у 4 секціях без зайвої рамки |
 |:---:|:---:|
-| ![Повітряна тривога — темна тема](docs/screenshots/map_alert_dark.png) | ![Тривога поруч — панель налаштувань](docs/screenshots/map_nearby_drawer.png) |
+| ![Карта тривог — темна тема](docs/screenshots/map_alert_dark.png) | ![Налаштування у 4 секціях](docs/screenshots/settings_sections.png) |
 
-| Англійський інтерфейс + світла тема | Режими індикатора на панелі завдань |
+| Англійський інтерфейс + світла тема + шар укриттів (Київ) | Вкладка «Легенда» (11 категорій цілей і статуси карти) |
 |:---:|:---:|
-| ![Англійська версія — світла тема](docs/screenshots/map_english_light.png) | ![Стани на панелі завдань](docs/screenshots/taskbar_states.png) |
+| ![Англійська версія — світла тема та укриття](docs/screenshots/map_english_light.png) | ![Вкладка Легенда](docs/screenshots/legend_dark.png) |
+
+<div align="center">
+
+![Стани індикатора на панелі завдань](docs/screenshots/taskbar_states.png)
+
+*Стани індикатора на панелі завдань (темна й світла теми, включно зі згорнутою лінією)*
+
+</div>
 
 ---
 
@@ -99,56 +105,6 @@
 
 ---
 
-## Структура проєкту
-
-```text
-tryvoga_widget/
-├── rust/                          # Нативний віджет (Win32 + Direct2D)
-│   ├── src/
-│   │   ├── main.rs                # Головний цикл Win32, трей, хоткеї, меню
-│   │   ├── d2d.rs                 # Direct2D/DirectWrite контекст, градієнти, іконки
-│   │   ├── ui_pill.rs             # Індикатор на панелі завдань (горизонт./верт./лінія)
-│   │   ├── ui_popup.rs            # Вікно карти, Стрічка, Легенда, 4 секції налаштувань
-│   │   ├── map_renderer.rs        # Багаторівнева карта (LOD), hit testing, укриття
-│   │   ├── wash.rs                # Текстурні діагональні мазки фону
-│   │   ├── taskbar.rs             # Позиціонування (4 краї), DPI, захист оверлеїв
-│   │   ├── theme_sync.rs          # Світла/темна тема Windows + TranslucentTB
-│   │   ├── api.rs                 # Модель статусів, WinHTTP, геолокація, час
-│   │   ├── provider.rs            # Контракт AlertProvider і єдина модель відповіді
-│   │   ├── provider_manager.rs    # Автовибір, failover, свіжість, конфлікти
-│   │   ├── neptun_provider.rs     # NEPTUN (тільки /api/v1/alerts + атрибуція)
-│   │   ├── ubilling_provider.rs   # Ubilling (6 варіантів параметра source)
-│   │   ├── alerts_in_ua_provider.rs # Alerts.in.ua API v2 (+ fallback v1, ETag/IMS)
-│   │   ├── threat_categories.rs   # Реєстр 11 категорій повітряних загроз
-│   │   ├── threat_feed.rs         # Перемикані текстові канали цілей (адмін-рівень)
-│   │   ├── event_feed.rs          # Стрічка подій, фільтри, дедуплікація
-│   │   ├── sqlite.rs              # Локальна БД через системну winsqlite3.dll
-│   │   ├── background_sync.rs     # Фонове опитування, іконки трею 32×32 і тостів 48×48
-│   │   ├── secret_store.rs        # Шифрування секретів через Windows DPAPI
-│   │   ├── config.rs              # Збереження/завантаження config.json та логів
-│   │   └── regions.rs             # 27 регіонів, сусіди, переклади UA/EN
-│   ├── assets/tryvoga.ico         # Іконка застосунку
-│   ├── data/                      # Вбудовані резервні полігони та тестовий JSON
-│   ├── build.rs                   # PE-ресурси (іконка + видавець Kawoman)
-│   ├── Cargo.toml
-│   ├── start_widget.bat
-│   └── run_widget.vbs
-├── geodata/                       # Верифікована геооснова України (WGS84, KATOTTG)
-│   ├── oblasts.geojson            # 27 областей / АР Крим / Київ / Севастополь
-│   ├── districts.geojson          # 136 районів
-│   ├── hromadas.geojson           # 1 469 територіальних громад
-│   ├── shelters.json              # 4 466 укриттів України (OSM + КМДА)
-│   ├── region_mapping.json        # Мапінг KATOTTG ↔ API IDs
-│   ├── build_geodata.py           # Скрипт складання та валідації
-│   ├── tests/test_geodata.py      # Автоматичні тести геоданих
-│   └── README.md                  # Документація до геоданих
-├── docs/screenshots/              # Скріншоти для README
-├── README.md                      # Документація (українською)
-└── README.en.md                   # Documentation (English)
-```
-
----
-
 ## Запуск і збірка
 
 Запуск готового `.exe`:
@@ -185,45 +141,6 @@ pytest -p no:cacheprovider geodata\tests\test_geodata.py -v
 | **Клік по території на карті** | Обрати область, район або громаду |
 | **`Ctrl+V` / `Enter` / `Esc` (Джерела)** | Вставити, зберегти або скасувати введення токена Alerts.in.ua |
 | **`Esc`** | Закрити відкритий список або вікно віджета |
-
----
-
-## Конфігурація
-
-Файли застосунку зберігаються у `%APPDATA%\TryvogaWidget\`:
-- `config.json` — налаштування інтерфейсу, провайдерів, шарів і сповіщень;
-- `events.db` — локальна база SQLite для історії подій стрічки;
-- `shelters.json` *(необов'язково)* — власний список укриттів (JSON або GeoJSON `FeatureCollection`), має пріоритет над `geodata/shelters.json`;
-- `widget.log` — журнал роботи.
-
-Приклад `config.json` (токен зберігається лише зашифрованим через DPAPI):
-
-```json
-{
-  "region_id": "kyiv_city",
-  "auto_geo": true,
-  "offset_x": 6,
-  "poll_interval_sec": 15,
-  "sound_enabled": false,
-  "autostart": true,
-  "popup_theme": "auto",
-  "collapsed": false,
-  "language": "uk",
-  "provider": "neptun",
-  "selection_mode": "auto",
-  "fallback_provider": "ubilling",
-  "ubilling_source": "default",
-  "alerts_in_ua_token": "dpapi:...",
-  "district_detail_overview": true,
-  "show_shelters": false,
-  "show_info_feed": true,
-  "threat_source": "kpszsu",
-  "notify_official_alert": true,
-  "notify_status_change": true,
-  "notify_source_error": true,
-  "compact_mode": false
-}
-```
 
 ---
 

@@ -16,15 +16,21 @@ Lightweight native Windows 11 taskbar Air Raid Alert map widget for Ukraine, wri
 
 ## Screenshots
 
-> Screenshots below show the core UI modes (dark/light themes, UA/EN localization, and taskbar pill states).
-
-| Active alert (dark theme, brush wash) | Alert nearby + settings view (UA / EN) |
+| Alert map (dark theme, districts, targets, Nearby gradient) | Settings organized in 4 borderless sections |
 |:---:|:---:|
-| ![Active alert — dark theme](docs/screenshots/map_alert_dark.png) | ![Alert nearby — settings view](docs/screenshots/map_nearby_drawer.png) |
+| ![Alert map — dark theme](docs/screenshots/map_alert_dark.png) | ![Settings in 4 sections](docs/screenshots/settings_sections.png) |
 
-| English UI + light theme | Taskbar indicator states |
+| English UI + light theme + shelters layer (Kyiv) | Legend tab (11 target categories & map statuses) |
 |:---:|:---:|
-| ![English UI — light theme](docs/screenshots/map_english_light.png) | ![Taskbar states](docs/screenshots/taskbar_states.png) |
+| ![English UI — light theme and shelters](docs/screenshots/map_english_light.png) | ![Legend tab](docs/screenshots/legend_dark.png) |
+
+<div align="center">
+
+![Taskbar indicator states](docs/screenshots/taskbar_states.png)
+
+*Taskbar indicator states (dark & light themes, including the collapsed line)*
+
+</div>
 
 ---
 
@@ -98,56 +104,6 @@ Lightweight native Windows 11 taskbar Air Raid Alert map widget for Ukraine, wri
 
 ---
 
-## Project Structure
-
-```text
-tryvoga_widget/
-├── rust/                            # Native widget (Win32 + Direct2D)
-│   ├── src/
-│   │   ├── main.rs                  # Win32 loop, tray, hotkeys, menus
-│   │   ├── d2d.rs                   # Direct2D/DirectWrite helpers, gradients, icons
-│   │   ├── ui_pill.rs               # Taskbar indicator (horiz./vert./collapsed line)
-│   │   ├── ui_popup.rs              # Map, Feed, Legend, 4-section Settings UI
-│   │   ├── map_renderer.rs          # Multi-level LOD map, hit testing, shelters
-│   │   ├── wash.rs                  # Textured diagonal brush washes
-│   │   ├── taskbar.rs               # 4-edge positioning, DPI, overlay exemptions
-│   │   ├── theme_sync.rs            # Windows light/dark theme + TranslucentTB
-│   │   ├── api.rs                   # Status model, WinHTTP, geolocation, time
-│   │   ├── provider.rs              # AlertProvider contract & unified response
-│   │   ├── provider_manager.rs      # Auto selection, failover, freshness, conflicts
-│   │   ├── neptun_provider.rs       # NEPTUN (/api/v1/alerts only + attribution)
-│   │   ├── ubilling_provider.rs     # Ubilling (6 source variants)
-│   │   ├── alerts_in_ua_provider.rs # Alerts.in.ua API v2 (+ v1 fallback, IMS)
-│   │   ├── threat_categories.rs     # 11 aerial threat categories registry
-│   │   ├── threat_feed.rs           # Switchable text target feeds (admin-level)
-│   │   ├── event_feed.rs            # Event feed, filters, deduplication
-│   │   ├── sqlite.rs                # Local DB via Windows winsqlite3.dll
-│   │   ├── background_sync.rs       # Background polling, 32×32 tray & 48×48 toast icons
-│   │   ├── secret_store.rs          # Windows DPAPI secret encryption
-│   │   ├── config.rs                # config.json & logging
-│   │   └── regions.rs               # 27 regions, neighbors, UA/EN names
-│   ├── assets/tryvoga.ico           # App icon
-│   ├── data/                        # Embedded fallback polygons & sample JSON
-│   ├── build.rs                     # PE resources (icon + publisher Kawoman)
-│   ├── Cargo.toml
-│   ├── start_widget.bat
-│   └── run_widget.vbs
-├── geodata/                         # Verified Ukraine geodata (WGS84, KATOTTG)
-│   ├── oblasts.geojson              # 27 oblasts / AR Crimea / Kyiv / Sevastopol
-│   ├── districts.geojson            # 136 districts
-│   ├── hromadas.geojson             # 1,469 territorial hromadas
-│   ├── shelters.json                # 4,466 Ukrainian shelters (OSM + KMDA)
-│   ├── region_mapping.json          # KATOTTG ↔ API ID mapping
-│   ├── build_geodata.py             # Reproducible build & validation script
-│   ├── tests/test_geodata.py        # Automated geodata integrity tests
-│   └── README.md                    # Geodata documentation
-├── docs/screenshots/                # README screenshots
-├── README.md                        # Documentation (Ukrainian)
-└── README.en.md                     # Documentation (English)
-```
-
----
-
 ## Build & Run
 
 Launch the built executable:
@@ -184,45 +140,6 @@ pytest -p no:cacheprovider geodata\tests\test_geodata.py -v
 | **Click territory on map** | Select oblast, district, or hromada |
 | **`Ctrl+V` / `Enter` / `Esc` (Sources)** | Paste, save, or cancel Alerts.in.ua token input |
 | **`Esc`** | Close open dropdown or popup window |
-
----
-
-## Configuration
-
-App data is stored under `%APPDATA%\TryvogaWidget\`:
-- `config.json` — UI, providers, layers, and notification settings;
-- `events.db` — local SQLite database for event feed history;
-- `shelters.json` *(optional)* — custom shelter list (JSON or GeoJSON `FeatureCollection`), overrides `geodata/shelters.json`;
-- `widget.log` — runtime log.
-
-Example `config.json` (tokens are always stored DPAPI-encrypted):
-
-```json
-{
-  "region_id": "kyiv_city",
-  "auto_geo": true,
-  "offset_x": 6,
-  "poll_interval_sec": 15,
-  "sound_enabled": false,
-  "autostart": true,
-  "popup_theme": "auto",
-  "collapsed": false,
-  "language": "en",
-  "provider": "neptun",
-  "selection_mode": "auto",
-  "fallback_provider": "ubilling",
-  "ubilling_source": "default",
-  "alerts_in_ua_token": "dpapi:...",
-  "district_detail_overview": true,
-  "show_shelters": false,
-  "show_info_feed": true,
-  "threat_source": "kpszsu",
-  "notify_official_alert": true,
-  "notify_status_change": true,
-  "notify_source_error": true,
-  "compact_mode": false
-}
-```
 
 ---
 
