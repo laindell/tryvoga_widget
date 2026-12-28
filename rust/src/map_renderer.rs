@@ -1538,6 +1538,7 @@ pub struct MapRenderOptions {
     pub en: bool,
     pub lod_thresholds: LodThresholds,
     pub lod_mode: LodMode,
+    pub show_district_overview: bool,
 }
 
 impl Default for MapRenderOptions {
@@ -1553,7 +1554,153 @@ impl Default for MapRenderOptions {
             en: false,
             lod_thresholds: LodThresholds::default(),
             lod_mode: LodMode::Auto,
+            show_district_overview: true,
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MapOverlayItem {
+    pub territory_id: String,
+    pub category: crate::threat_categories::ThreatCategoryId,
+    pub unread_count: usize,
+    pub age_label: String,
+    pub intercepted_recent: bool,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ShelterPoint {
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default)]
+    pub name: String,
+}
+
+pub fn load_local_shelters(path: &Path) -> Vec<ShelterPoint> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<ShelterPoint>>(&raw).unwrap_or_default()
+}
+
+/// Renders administrative territory overlays (Home marker, confirmed event badges, optional shelters).
+/// Strictly anchors markers at administrative centroids — NEVER fabricates flight trajectories.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_map_overlays(
+    d2d: &D2dContext,
+    rect: D2D_RECT_F,
+    data: &MultiLevelMapData,
+    proj: &MapProjection,
+    selected_widget_region_id: &str,
+    items: &[MapOverlayItem],
+    shelters: &[ShelterPoint],
+    show_shelters: bool,
+    light_mode: bool,
+) {
+    unsafe {
+        d2d.dc_rt.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
+    let reg = crate::threat_categories::ThreatCategoryRegistry::global();
+    let tf_pill = d2d.make_text_format(
+        "Segoe UI",
+        8.5,
+        DWRITE_FONT_WEIGHT_DEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    );
+
+    // 1. Optional verified local shelters
+    if show_shelters && !shelters.is_empty() {
+        let sb = d2d.brush(if light_mode {
+            Rgba::hex(0x0284c7, 0.92)
+        } else {
+            Rgba::hex(0x38bdf8, 0.92)
+        });
+        let ring = d2d.brush(if light_mode {
+            Rgba::hex(0xffffff, 0.95)
+        } else {
+            Rgba::hex(0x0f172a, 0.95)
+        });
+        for sh in shelters {
+            let (sx, sy) = proj.project(sh.lon, sh.lat);
+            if sx < rect.left || sx > rect.right || sy < rect.top || sy > rect.bottom {
+                continue;
+            }
+            unsafe {
+                let r = rectf(sx - 3.5, sy - 3.5, 7.0, 7.0);
+                d2d.dc_rt.FillRectangle(&r, &sb);
+                d2d.dc_rt.DrawRectangle(&r, &ring, 0.9, None);
+            }
+        }
+    }
+
+    // 2. Confirmed administrative territory event markers
+    for item in items {
+        let Some(feat) = data.feature_by_id(&item.territory_id) else {
+            continue;
+        };
+        let (cx, cy) = proj.project(feat.centroid.0, feat.centroid.1);
+        if cx < rect.left - 16.0 || cx > rect.right + 16.0 || cy < rect.top - 16.0 || cy > rect.bottom + 16.0 {
+            continue;
+        }
+        // Keep confirmed threat/interception markers centered inside their territory polygon
+        let mx = cx;
+        let my = cy - 6.0;
+
+        if item.intercepted_recent {
+            let x_col = if light_mode { Rgba::hex(0x111827, 1.0) } else { Rgba::hex(0xffffff, 1.0) };
+            let bg = if light_mode { Rgba::u8(255, 255, 255, 220) } else { Rgba::u8(20, 22, 26, 220) };
+            let br = d2d.brush(bg);
+            unsafe {
+                d2d.dc_rt.FillEllipse(&D2D1_ELLIPSE { point: pt(mx, my), radiusX: 8.5, radiusY: 8.5 }, &br);
+            }
+            d2d.draw_interception_cross(mx, my, 12.0, x_col, 2.0);
+            continue;
+        }
+
+        if item.category.is_known() {
+            let spec = reg.get(item.category);
+            let col = if light_mode { Rgba::hex(0x111827, 1.0) } else { Rgba::hex(0xffffff, 1.0) };
+            let bg = if light_mode { Rgba::u8(255, 255, 255, 210) } else { Rgba::u8(18, 20, 26, 210) };
+            let bd = spec.colors.fg(light_mode);
+            let br_bg = d2d.brush(bg);
+            let br_bd = d2d.brush(bd);
+            unsafe {
+                let el = D2D1_ELLIPSE { point: pt(mx, my), radiusX: 9.0, radiusY: 9.0 };
+                d2d.dc_rt.FillEllipse(&el, &br_bg);
+                d2d.dc_rt.DrawEllipse(&el, &br_bd, 1.2, Some(&d2d.round_stroke));
+            }
+            d2d.draw_threat_icon(spec.icon, mx, my, 12.5, col, 1.2);
+        }
+
+        if !item.age_label.is_empty() {
+            let pw = (item.age_label.chars().count() as f32 * 5.0 + 8.0).max(26.0);
+            let pr = rectf(mx - pw * 0.5, my + 8.0, pw, 12.0);
+            d2d.fill_rr(pr, 3.0, if light_mode { Rgba::u8(255, 255, 255, 224) } else { Rgba::u8(15, 17, 22, 224) });
+            d2d.draw_text(&item.age_label, &tf_pill, pr, if light_mode { Rgba::hex(0x111827, 1.0) } else { Rgba::hex(0xe5e7eb, 1.0) });
+        }
+
+        if item.unread_count > 0 {
+            let badge = format!("+{}", item.unread_count.min(99));
+            let bw = (badge.chars().count() as f32 * 5.0 + 6.0).max(16.0);
+            let br = rectf(mx + 6.0, my - 13.0, bw, 12.0);
+            d2d.fill_rr(br, 6.0, if light_mode { Rgba::hex(0x111827, 1.0) } else { Rgba::hex(0xffffff, 1.0) });
+            d2d.draw_text(&badge, &tf_pill, br, if light_mode { Rgba::hex(0xffffff, 1.0) } else { Rgba::hex(0x111827, 1.0) });
+        }
+    }
+
+    // 3. Home / selected region dot
+    if let Some(oid) = data.oblast_id_for_widget_id(selected_widget_region_id) {
+        if let Some(feat) = data.feature_by_id(oid) {
+            let (hx, hy) = proj.project(feat.centroid.0, feat.centroid.1);
+            if hx >= rect.left && hx <= rect.right && hy >= rect.top && hy <= rect.bottom {
+                d2d.draw_home_marker(hx, hy - 14.0, 4.2, light_mode);
+            }
+        }
+    }
+
+    unsafe {
+        d2d.dc_rt.PopAxisAlignedClip();
     }
 }
 
@@ -1771,21 +1918,51 @@ pub fn draw_multilevel_map(
 
     match active_level {
         AdminLevel::Oblast => {
-            // Non-special oblasts first
-            for f in &data.oblasts {
-                if f.is_special_city() || !f.bbox.intersects(&vis) {
-                    continue;
+            let use_district_overview = opts.show_district_overview
+                && !data.districts.is_empty()
+                && data.districts.iter().any(|d| statuses.contains_key(&d.id));
+            if use_district_overview {
+                for f in &data.districts {
+                    if !f.bbox.intersects(&vis) {
+                        continue;
+                    }
+                    let (fill, border, _w, is_sel, is_hov) = style_for(f);
+                    set_col(&fill_brush, fill);
+                    set_col(&border_brush, border);
+                    draw_feature_fill_and_stroke(d2d, f, &proj, 0.75, &fill_brush, &border_brush, 0.50, true, true);
+                    features_drawn += 1;
+                    if is_sel {
+                        deferred_sel.push(f);
+                    }
+                    if is_hov {
+                        deferred_hov.push(f);
+                    }
                 }
-                let (fill, border, w, is_sel, is_hov) = style_for(f);
-                set_col(&fill_brush, fill);
-                set_col(&border_brush, border);
-                draw_feature_fill_and_stroke(d2d, f, &proj, 0.75, &fill_brush, &border_brush, w, true, true);
-                features_drawn += 1;
-                if is_sel {
-                    deferred_sel.push(f);
+                // Crisp oblast boundaries over sub-oblast districts
+                set_col(&border_brush, pal.oblast_overlay_border);
+                for f in &data.oblasts {
+                    if f.is_special_city() || !f.bbox.intersects(&vis) {
+                        continue;
+                    }
+                    draw_feature_fill_and_stroke(d2d, f, &proj, 0.75, &fill_brush, &border_brush, 1.05, false, true);
                 }
-                if is_hov {
-                    deferred_hov.push(f);
+            } else {
+                // Non-special oblasts first
+                for f in &data.oblasts {
+                    if f.is_special_city() || !f.bbox.intersects(&vis) {
+                        continue;
+                    }
+                    let (fill, border, w, is_sel, is_hov) = style_for(f);
+                    set_col(&fill_brush, fill);
+                    set_col(&border_brush, border);
+                    draw_feature_fill_and_stroke(d2d, f, &proj, 0.75, &fill_brush, &border_brush, w, true, true);
+                    features_drawn += 1;
+                    if is_sel {
+                        deferred_sel.push(f);
+                    }
+                    if is_hov {
+                        deferred_hov.push(f);
+                    }
                 }
             }
             // Special-status cities on top so they are never hidden inside host oblast
@@ -2271,6 +2448,7 @@ pub fn draw_ukraine_map(
     d2d: &D2dContext,
     rect: D2D_RECT_F,
     alerts: &HashMap<&'static str, bool>,
+    states: Option<&HashMap<&'static str, crate::provider::TerritoryAlertState>>,
     selected_region_id: &str,
     hovered_region_id: Option<&str>,
     hovered_neighbor_id: Option<&str>,
@@ -2330,21 +2508,38 @@ pub fn draw_ukraine_map(
     let mini_calm_fill = if light_mode { Rgba::u8(0, 0, 0, 44) } else { Rgba::u8(255, 255, 255, 44) };
     let mini_calm_stroke = if light_mode { Rgba::u8(0, 0, 0, 56) } else { Rgba::u8(255, 255, 255, 46) };
     let mini_alert_fill = if light_mode { Rgba::hex(0xd93829, 1.0) } else { Rgba::hex(0xb83932, 1.0) };
+    let mini_warning_fill = if light_mode { Rgba::hex(0xb7791f, 1.0) } else { Rgba::hex(0xf2c14e, 1.0) };
     let mini_sel_calm_fill = if light_mode { Rgba::hex(0x137333, 1.0) } else { Rgba::hex(0x56c288, 1.0) };
 
     let mut deferred: Vec<(&'static str, Vec<(f32, f32)>)> = Vec::new();
     for (rid, rings) in &load_map_geometry().polygons {
+        let is_warning = states
+            .and_then(|st| st.get(rid))
+            .map(|s| *s == crate::provider::TerritoryAlertState::Warning)
+            .unwrap_or(false);
         let is_alert = *alerts.get(rid).unwrap_or(&false);
         let is_selected = *rid == selected_region_id;
         let is_neighbor = nbs.contains(rid);
         let is_hovered = hovered_region_id == Some(*rid);
 
         let (mut fill, mut border, mut width): (Rgba, Rgba, f32) = if is_mini {
-            if is_selected && is_alert {
+            if is_selected && is_warning {
+                (
+                    mini_warning_fill,
+                    if light_mode { Rgba::hex(0x171717, 1.0) } else { Rgba::hex(0xffffff, 1.0) },
+                    0.8,
+                )
+            } else if is_selected && is_alert {
                 (
                     if light_mode { Rgba::hex(0xc42b1c, 1.0) } else { Rgba::hex(0xff5252, 1.0) },
                     if light_mode { Rgba::hex(0x171717, 1.0) } else { Rgba::hex(0xffffff, 1.0) },
                     0.8,
+                )
+            } else if is_warning {
+                (
+                    mini_warning_fill,
+                    if light_mode { Rgba::u8(0, 0, 0, 62) } else { Rgba::u8(0, 0, 0, 92) },
+                    0.35,
                 )
             } else if is_neighbor && is_alert && !sel_alert {
                 (
@@ -2367,6 +2562,8 @@ pub fn draw_ukraine_map(
             } else {
                 (mini_calm_fill, mini_calm_stroke, 0.3)
             }
+        } else if is_warning {
+            (mini_warning_fill, mini_warning_fill, if is_selected { 1.9 } else { 0.85 })
         } else if is_selected && is_alert {
             (pal.alert_sel, pal.alert_sel_border, 1.9)
         } else if is_neighbor && is_alert && !sel_alert {
@@ -2924,6 +3121,102 @@ mod tests {
         for d in &emb.districts {
             let oid = d.oblast_id.as_deref().expect("district oblast_id");
             assert!(emb.feature_by_id(oid).is_some(), "missing oblast KATOTTG {oid}");
+        }
+    }
+
+    #[test]
+    fn test_sub_oblast_district_overview_colors_only_alerted_raions() {
+        let data = MultiLevelMapData::from_geojson_strs(
+            Some(TEST_OBLASTS_GEOJSON),
+            Some(TEST_DISTRICTS_GEOJSON),
+            Some(TEST_HROMADAS_GEOJSON),
+            None,
+        )
+        .expect("parse synthetic");
+
+        let d2d = D2dContext::new().expect("D2D context");
+        let mut surf = LayeredSurface::new();
+        assert!(surf.ensure(360, 220));
+        let rect = rectf(0.0, 0.0, 360.0, 220.0);
+
+        // Partial oblast alert: UA0101 is Alert while sibling UA0102 stays Clear
+        let mut statuses = HashMap::new();
+        statuses.insert("UA01".to_string(), TerritoryStatus::PartialAlert);
+        statuses.insert("UA0101".to_string(), TerritoryStatus::Alert);
+        statuses.insert("UA0102".to_string(), TerritoryStatus::Clear);
+        statuses.insert("UA0301".to_string(), TerritoryStatus::Clear);
+
+        let inter = MapInteractionState::default();
+        assert!(surf.begin_draw(&d2d, 1.0));
+        let st_ov = draw_multilevel_map(
+            &d2d,
+            rect,
+            &data,
+            &statuses,
+            &inter,
+            &MapRenderOptions { zoom: 1.0, show_district_overview: true, ..Default::default() },
+        );
+        unsafe { let _ = d2d.dc_rt.EndDraw(None, None); }
+        let px_ov = surf.copy_bgra_pixels().unwrap();
+
+        assert!(surf.begin_draw(&d2d, 1.0));
+        let _st_off = draw_multilevel_map(
+            &d2d,
+            rect,
+            &data,
+            &statuses,
+            &inter,
+            &MapRenderOptions { zoom: 1.0, show_district_overview: false, ..Default::default() },
+        );
+        unsafe { let _ = d2d.dc_rt.EndDraw(None, None); }
+        let px_off = surf.copy_bgra_pixels().unwrap();
+
+        assert_eq!(st_ov.active_level, AdminLevel::Oblast);
+        assert!(st_ov.features_drawn >= 3);
+        assert_ne!(px_ov, px_off, "district overview must render differently from whole-oblast fill");
+    }
+
+    #[test]
+    fn test_offscreen_direct2d_renders_map_overlays_and_multidpi() {
+        let data = MultiLevelMapData::from_geojson_strs(
+            Some(TEST_OBLASTS_GEOJSON),
+            Some(TEST_DISTRICTS_GEOJSON),
+            None,
+            None,
+        )
+        .expect("parse synthetic");
+
+        let d2d = D2dContext::new().expect("D2D context");
+        let mut surf = LayeredSurface::new();
+        let rect = rectf(0.0, 0.0, 320.0, 200.0);
+        let items = vec![
+            MapOverlayItem {
+                territory_id: "UA0101".to_string(),
+                category: crate::threat_categories::ThreatCategoryId::Shahed,
+                unread_count: 2,
+                age_label: "2 хв".to_string(),
+                intercepted_recent: false,
+            },
+            MapOverlayItem {
+                territory_id: "UA0102".to_string(),
+                category: crate::threat_categories::ThreatCategoryId::Ballistic,
+                unread_count: 0,
+                age_label: String::new(),
+                intercepted_recent: true,
+            },
+        ];
+        let shelters = vec![ShelterPoint { lat: 49.5, lon: 29.0, name: "Shelter".to_string() }];
+
+        for dpr in [1.0f32, 1.25f32, 1.5f32] {
+            let pw = (320.0 * dpr).round() as i32;
+            let ph = (200.0 * dpr).round() as i32;
+            assert!(surf.ensure(pw, ph));
+            assert!(surf.begin_draw(&d2d, dpr));
+            let proj = MapProjection::from_bounds(data.bounds, rect, 4.0, false, 1.0, 0.0, 0.0);
+            draw_map_overlays(&d2d, rect, &data, &proj, "kyiv_oblast", &items, &shelters, true, false);
+            unsafe { let _ = d2d.dc_rt.EndDraw(None, None); }
+            let px = surf.copy_bgra_pixels().unwrap();
+            assert!(px.iter().any(|&b| b != 0));
         }
     }
 }

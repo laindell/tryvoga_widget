@@ -624,6 +624,7 @@ fn parse_alerts_array(
                 state: initial_state,
                 changed_at: None,
                 alert_type: None,
+                threat_category: None,
                 raw_name: None,
             },
         );
@@ -641,13 +642,14 @@ fn parse_alerts_array(
             state: TerritoryAlertState::NoData,
             changed_at: None,
             alert_type: None,
+            threat_category: None,
             raw_name: None,
         });
     }
 
-    // Track parents that have active child alerts for automatic PartialAlert promotion
-    let mut partial_districts: HashSet<String> = HashSet::new();
-    let mut partial_oblasts: HashSet<String> = HashSet::new();
+    // Track parents that have active child alerts (preserving Warning vs red PartialAlert severity)
+    let mut partial_districts: HashMap<String, (TerritoryAlertState, Option<String>)> = HashMap::new();
+    let mut partial_oblasts: HashMap<String, (TerritoryAlertState, Option<String>)> = HashMap::new();
 
     for (idx, item) in arr.iter().enumerate() {
         let obj = item.as_object().ok_or_else(|| ProviderError::InvalidFormat {
@@ -704,16 +706,26 @@ fn parse_alerts_array(
         }
 
         if state.is_active_threat() {
+            let record_parent = |map: &mut HashMap<String, (TerritoryAlertState, Option<String>)>, key: &str| {
+                let entry = map
+                    .entry(key.to_string())
+                    .or_insert((state, changed_at.clone()));
+                if state_priority(state) > state_priority(entry.0) {
+                    *entry = (state, changed_at.clone());
+                } else if entry.1.is_none() && changed_at.is_some() {
+                    entry.1 = changed_at.clone();
+                }
+            };
             if level == AdminLevel::Hromada {
                 if let Some(ref did) = district_id {
-                    partial_districts.insert(did.clone());
+                    record_parent(&mut partial_districts, did);
                 }
                 if let Some(ref oid) = oblast_id {
-                    partial_oblasts.insert(oid.clone());
+                    record_parent(&mut partial_oblasts, oid);
                 }
             } else if level == AdminLevel::District {
                 if let Some(ref oid) = oblast_id {
-                    partial_oblasts.insert(oid.clone());
+                    record_parent(&mut partial_oblasts, oid);
                 }
             }
         }
@@ -723,33 +735,70 @@ fn parse_alerts_array(
             .map(|existing| state_priority(state) >= state_priority(existing.state))
             .unwrap_or(true);
         if replace {
+            let changed_copy = changed_at.clone();
+            let alert_type_copy = alert_type.clone();
+            let is_full_oblast = level == AdminLevel::Oblast && state.is_active_threat();
+            let kat_copy = katottg.clone();
             records.insert(
-                katottg.clone(),
+                katottg,
                 TerritoryAlertRecord {
-                    id: katottg,
+                    id: kat_copy.clone(),
                     widget_id,
                     level,
                     state,
                     changed_at,
                     alert_type,
+                    threat_category: None,
                     raw_name: title,
                 },
             );
-        }
-    }
-
-    // Promote Clear parent districts/oblasts to PartialAlert when a child unit has an active threat
-    for did in partial_districts {
-        if let Some(rec) = records.get_mut(&did) {
-            if rec.state == TerritoryAlertState::Clear {
-                rec.state = TerritoryAlertState::PartialAlert;
+            // Full-oblast alert propagates down to child districts that do not already have higher priority
+            if is_full_oblast {
+                for t in uid_map.by_uid.values() {
+                    if t.level == AdminLevel::District && t.oblast_id == kat_copy {
+                        let should_update = records
+                            .get(&t.katottg)
+                            .map(|r| state_priority(state) > state_priority(r.state))
+                            .unwrap_or(true);
+                        if should_update {
+                            if let Some(rec) = records.get_mut(&t.katottg) {
+                                rec.state = state;
+                                rec.changed_at = changed_copy.clone();
+                                rec.alert_type = alert_type_copy.clone();
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    for oid in partial_oblasts {
+
+    // Promote Clear parent districts/oblasts preserving Warning (yellow-only) vs PartialAlert (red)
+    for (did, (child_state, child_ts)) in partial_districts {
+        if let Some(rec) = records.get_mut(&did) {
+            if rec.state == TerritoryAlertState::Clear {
+                rec.state = if child_state == TerritoryAlertState::Warning {
+                    TerritoryAlertState::Warning
+                } else {
+                    TerritoryAlertState::PartialAlert
+                };
+                if rec.changed_at.is_none() {
+                    rec.changed_at = child_ts;
+                }
+            }
+        }
+    }
+    for (oid, (child_state, child_ts)) in partial_oblasts {
         if let Some(rec) = records.get_mut(&oid) {
             if rec.state == TerritoryAlertState::Clear {
-                rec.state = TerritoryAlertState::PartialAlert;
+                rec.state = if child_state == TerritoryAlertState::Warning {
+                    TerritoryAlertState::Warning
+                } else {
+                    TerritoryAlertState::PartialAlert
+                };
+                if rec.changed_at.is_none() {
+                    rec.changed_at = child_ts;
+                }
             }
         }
     }
@@ -810,6 +859,7 @@ fn parse_compact_iot_string(
                 } else {
                     None
                 },
+                threat_category: None,
                 raw_name: None,
             },
         );

@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::api::{parse_changed_timestamp, SimpleDateTime};
 use crate::map_renderer::{AdminLevel, TerritoryStatus};
 use crate::regions::{neighbors_of, normalize_region_name, region_by_id, REGIONS};
+use crate::threat_categories::{ThreatCategoryId, ThreatCategoryRegistry};
 use crate::ubilling_provider::parse_ubilling_states_map;
 
 // ============================================================================
@@ -253,7 +254,20 @@ pub struct TerritoryAlertRecord {
     pub state: TerritoryAlertState,
     pub changed_at: Option<String>,
     pub alert_type: Option<String>,
+    pub threat_category: Option<ThreatCategoryId>,
     pub raw_name: Option<String>,
+}
+
+impl TerritoryAlertRecord {
+    /// Returns `None` when there is no active threat on this territory.
+    /// Otherwise returns the confirmed category, or `ThreatCategoryId::Unknown`
+    /// if the provider did not identify a specific threat type.
+    pub fn effective_threat_category(&self) -> Option<ThreatCategoryId> {
+        if !self.state.is_active_threat() {
+            return None;
+        }
+        Some(self.threat_category.unwrap_or(ThreatCategoryId::Unknown))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -517,6 +531,26 @@ fn parse_unified_territories(
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let raw_threat_cat = obj
+            .get("threat_category")
+            .or_else(|| obj.get("threat_type"))
+            .or_else(|| obj.get("category"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let reg = ThreatCategoryRegistry::global();
+        let threat_category = if let Some(raw_cat) = raw_threat_cat {
+            Some(reg.classify_for_provider(&source.id, Some(raw_cat)))
+        } else if let Some(ref atype) = alert_type {
+            let mapped = reg.classify_for_provider(&source.id, Some(atype));
+            if mapped.is_known() {
+                Some(mapped)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let raw_name = obj
             .get("name")
             .and_then(|v| v.as_str())
@@ -550,6 +584,7 @@ fn parse_unified_territories(
                 state,
                 changed_at,
                 alert_type,
+                threat_category,
                 raw_name,
             },
         );

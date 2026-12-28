@@ -637,6 +637,7 @@ pub fn parse_neptun_alerts_payload(
                 state: TerritoryAlertState::Clear,
                 changed_at: None,
                 alert_type: None,
+                threat_category: None,
                 raw_name: None,
             },
         );
@@ -651,6 +652,7 @@ pub fn parse_neptun_alerts_payload(
                 state: TerritoryAlertState::Clear,
                 changed_at: None,
                 alert_type: None,
+                threat_category: None,
                 raw_name: None,
             },
         );
@@ -685,10 +687,11 @@ pub fn parse_neptun_alerts_payload(
             .map(|r| state_priority(state) >= state_priority(r.state))
             .unwrap_or(true);
         if replace {
+            let changed_copy = since.clone();
             records.insert(
                 kat.clone(),
                 TerritoryAlertRecord {
-                    id: kat,
+                    id: kat.clone(),
                     widget_id: Some(wid),
                     level: AdminLevel::Oblast,
                     state,
@@ -698,14 +701,32 @@ pub fn parse_neptun_alerts_payload(
                     } else {
                         None
                     },
+                    threat_category: None,
                     raw_name: if name.is_empty() { None } else { Some(name.to_string()) },
                 },
             );
+            // Full-oblast alert propagates down to all child districts unless already higher priority
+            if state.is_active_threat() {
+                for d in index.districts.iter().filter(|d| d.oblast_id == kat) {
+                    let should_update = records
+                        .get(&d.katottg)
+                        .map(|r| state_priority(state) > state_priority(r.state))
+                        .unwrap_or(true);
+                    if should_update {
+                        if let Some(rec) = records.get_mut(&d.katottg) {
+                            rec.state = state;
+                            rec.changed_at = changed_copy.clone();
+                            rec.alert_type = Some("air_raid".to_string());
+                        }
+                    }
+                }
+            }
         }
     }
 
-    // 2. Active district (raion) alerts + parent oblast PartialAlert promotion
-    let mut partial_oblasts: HashSet<String> = HashSet::new();
+    // 2. Active district (raion) alerts + severity-preserving parent oblast promotion
+    //    Yellow-only children promote Clear parent -> Warning; red children promote Clear parent -> PartialAlert.
+    let mut partial_oblasts: HashMap<String, (TerritoryAlertState, Option<String>)> = HashMap::new();
     for (idx, item) in raions_arr.iter().enumerate() {
         let obj = item.as_object().ok_or_else(|| ProviderError::InvalidFormat {
             reason: format!("raions[{idx}] must be an object"),
@@ -729,7 +750,12 @@ pub fn parse_neptun_alerts_payload(
             continue;
         }
         if state.is_active_threat() {
-            partial_oblasts.insert(okat);
+            let entry = partial_oblasts.entry(okat).or_insert((state, since.clone()));
+            if state_priority(state) > state_priority(entry.0) {
+                *entry = (state, since.clone());
+            } else if entry.1.is_none() && since.is_some() {
+                entry.1 = since.clone();
+            }
         }
         let replace = records
             .get(&dkat)
@@ -749,16 +775,24 @@ pub fn parse_neptun_alerts_payload(
                     } else {
                         None
                     },
+                    threat_category: None,
                     raw_name: if name.is_empty() { None } else { Some(name.to_string()) },
                 },
             );
         }
     }
 
-    for okat in partial_oblasts {
+    for (okat, (child_state, child_since)) in partial_oblasts {
         if let Some(rec) = records.get_mut(&okat) {
             if rec.state == TerritoryAlertState::Clear {
-                rec.state = TerritoryAlertState::PartialAlert;
+                rec.state = if child_state == TerritoryAlertState::Warning {
+                    TerritoryAlertState::Warning
+                } else {
+                    TerritoryAlertState::PartialAlert
+                };
+                if rec.changed_at.is_none() {
+                    rec.changed_at = child_since;
+                }
             }
         }
     }
@@ -1113,8 +1147,9 @@ mod tests {
         assert!(resp.unmapped_keys.is_empty());
         assert_eq!(resp.state_for_widget_id("crimea"), TerritoryAlertState::Alert);
         assert_eq!(resp.state_for_widget_id("sevastopol"), TerritoryAlertState::Alert);
-        // Active district promotes Clear parent oblast to PartialAlert
-        assert_eq!(resp.state_for_widget_id("kyiv_oblast"), TerritoryAlertState::PartialAlert);
+        // Yellow-only district promotes Clear parent oblast to Warning (yellow, not red!)
+        // Red district promotes Clear parent oblast to PartialAlert
+        assert_eq!(resp.state_for_widget_id("kyiv_oblast"), TerritoryAlertState::Warning);
         assert_eq!(resp.state_for_widget_id("kharkiv"), TerritoryAlertState::PartialAlert);
         assert_eq!(resp.state_for_widget_id("zhytomyr"), TerritoryAlertState::PartialAlert);
         assert_eq!(resp.state_for_widget_id("dnipro"), TerritoryAlertState::PartialAlert);

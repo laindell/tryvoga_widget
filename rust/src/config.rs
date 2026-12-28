@@ -42,6 +42,14 @@ pub fn get_log_path() -> PathBuf {
     get_app_data_dir().join("widget.log")
 }
 
+pub fn get_events_db_path() -> PathBuf {
+    get_app_data_dir().join("events.db")
+}
+
+pub fn get_shelters_path() -> PathBuf {
+    get_app_data_dir().join("shelters.json")
+}
+
 pub fn log_msg(level: &str, msg: &str) {
     let lock = LOG_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().ok();
@@ -96,13 +104,20 @@ fn default_ubilling_source() -> String {
     "default".to_string()
 }
 fn default_provider() -> String {
-    "ubilling".to_string()
+    "neptun".to_string()
 }
 fn default_selection_mode() -> String {
     "auto".to_string()
 }
 fn default_fallback_provider() -> String {
-    "neptun".to_string()
+    "ubilling".to_string()
+}
+
+pub fn min_poll_interval_for_provider(provider: &str) -> u32 {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "neptun" | "ubilling" | "alerts_in_ua" => 10,
+        _ => 10,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +152,20 @@ pub struct WidgetConfig {
     pub fallback_provider: String,
     #[serde(default)]
     pub alerts_in_ua_token: String,
+    #[serde(default = "default_true")]
+    pub district_detail_overview: bool,
+    #[serde(default)]
+    pub show_shelters: bool,
+    #[serde(default = "default_true")]
+    pub show_info_feed: bool,
+    #[serde(default = "default_true")]
+    pub notify_official_alert: bool,
+    #[serde(default = "default_true")]
+    pub notify_status_change: bool,
+    #[serde(default = "default_true")]
+    pub notify_source_error: bool,
+    #[serde(default)]
+    pub compact_mode: bool,
 }
 
 impl Default for WidgetConfig {
@@ -153,10 +182,17 @@ impl Default for WidgetConfig {
             collapsed: false,
             language: "uk".to_string(),
             ubilling_source: "default".to_string(),
-            provider: "ubilling".to_string(),
+            provider: default_provider(),
             selection_mode: "auto".to_string(),
-            fallback_provider: "neptun".to_string(),
+            fallback_provider: default_fallback_provider(),
             alerts_in_ua_token: String::new(),
+            district_detail_overview: true,
+            show_shelters: false,
+            show_info_feed: true,
+            notify_official_alert: true,
+            notify_status_change: true,
+            notify_source_error: true,
+            compact_mode: false,
         }
     }
 }
@@ -170,6 +206,15 @@ impl WidgetConfig {
         match serde_json::from_str::<Self>(&raw) {
             Ok(mut cfg) => {
                 cfg.sanitize();
+                // Migrate legacy plaintext token to DPAPI immediately so secrets never remain on disk
+                if !cfg.alerts_in_ua_token.is_empty()
+                    && !crate::secret_store::is_protected(&cfg.alerts_in_ua_token)
+                {
+                    if let Ok(enc) = crate::secret_store::protect_secret(&cfg.alerts_in_ua_token) {
+                        cfg.alerts_in_ua_token = enc;
+                        cfg.save();
+                    }
+                }
                 cfg
             }
             Err(e) => {
@@ -181,7 +226,6 @@ impl WidgetConfig {
 
     pub fn sanitize(&mut self) {
         self.offset_x = self.offset_x.clamp(-400, 1200);
-        self.poll_interval_sec = self.poll_interval_sec.clamp(5, 300);
         if !VALID_POPUP_THEMES.contains(&self.popup_theme.as_str()) {
             self.popup_theme = "auto".to_string();
         }
@@ -193,26 +237,55 @@ impl WidgetConfig {
                 .key()
                 .to_string();
         if !VALID_PROVIDERS.contains(&self.provider.as_str()) {
-            self.provider = "ubilling".to_string();
+            self.provider = default_provider();
         }
         if !VALID_SELECTION_MODES.contains(&self.selection_mode.as_str()) {
             self.selection_mode = "auto".to_string();
         }
         if !VALID_FALLBACK_PROVIDERS.contains(&self.fallback_provider.as_str()) {
-            self.fallback_provider = "neptun".to_string();
+            self.fallback_provider = default_fallback_provider();
         }
+        let min_poll = min_poll_interval_for_provider(&self.provider);
+        self.poll_interval_sec = self.poll_interval_sec.clamp(min_poll, 300);
         self.alerts_in_ua_token = self.alerts_in_ua_token.trim().to_string();
+    }
+
+    pub fn effective_poll_interval_sec(&self) -> u32 {
+        let min_poll = min_poll_interval_for_provider(&self.provider);
+        self.poll_interval_sec.clamp(min_poll, 300)
+    }
+
+    pub fn set_alerts_in_ua_token(&mut self, plaintext: &str) {
+        let trimmed = plaintext.trim();
+        if trimmed.is_empty() {
+            self.alerts_in_ua_token.clear();
+            return;
+        }
+        match crate::secret_store::protect_secret(trimmed) {
+            Ok(enc) => self.alerts_in_ua_token = enc,
+            Err(e) => {
+                log_warn(&format!("DPAPI protect failed ({e}); token not saved in plaintext"));
+            }
+        }
     }
 
     pub fn effective_alerts_in_ua_token(&self) -> String {
         let local = self.alerts_in_ua_token.trim();
         if !local.is_empty() {
-            return local.to_string();
+            if let Ok(plain) = crate::secret_store::unprotect_secret(local) {
+                if !plain.is_empty() {
+                    return plain;
+                }
+            }
         }
         std::env::var("ALERTS_IN_UA_TOKEN")
             .unwrap_or_default()
             .trim()
             .to_string()
+    }
+
+    pub fn has_alerts_in_ua_token(&self) -> bool {
+        !self.effective_alerts_in_ua_token().is_empty()
     }
 
     pub fn is_en(&self) -> bool {
@@ -223,7 +296,19 @@ impl WidgetConfig {
         let path = get_config_path();
         let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
         let tmp = dir.join("cfg_tmp.json");
-        match serde_json::to_string_pretty(self) {
+        let mut to_save = self.clone();
+        if !to_save.alerts_in_ua_token.is_empty()
+            && !crate::secret_store::is_protected(&to_save.alerts_in_ua_token)
+        {
+            match crate::secret_store::protect_secret(&to_save.alerts_in_ua_token) {
+                Ok(enc) => to_save.alerts_in_ua_token = enc,
+                Err(e) => {
+                    log_warn(&format!("Refusing to save unprotected API token: {e}"));
+                    to_save.alerts_in_ua_token.clear();
+                }
+            }
+        }
+        match serde_json::to_string_pretty(&to_save) {
             Ok(data) => {
                 if fs::write(&tmp, data).is_ok() {
                     let _ = fs::rename(&tmp, &path).or_else(|_| {
@@ -234,6 +319,50 @@ impl WidgetConfig {
             }
             Err(e) => log_warn(&format!("Failed to serialize config: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_config_backward_compat_and_dpapi_protection() {
+        let legacy_json = r#"{
+            "region_id": "rivne",
+            "auto_geo": false,
+            "offset_x": 6,
+            "poll_interval_sec": 5,
+            "sound_enabled": false,
+            "autostart": true,
+            "detected_city": "Varash",
+            "popup_theme": "auto",
+            "collapsed": false,
+            "language": "uk",
+            "ubilling_source": "default",
+            "provider": "ubilling",
+            "selection_mode": "auto",
+            "fallback_provider": "neptun",
+            "alerts_in_ua_token": ""
+        }"#;
+        let mut cfg: WidgetConfig = serde_json::from_str(legacy_json).expect("legacy config parses");
+        cfg.sanitize();
+        assert_eq!(cfg.region_id, "rivne");
+        assert_eq!(cfg.poll_interval_sec, 10); // clamped to provider minimum
+        assert!(cfg.district_detail_overview);
+        assert!(cfg.show_info_feed);
+        assert!(!cfg.show_shelters);
+        assert!(cfg.notify_official_alert);
+        assert!(cfg.notify_status_change);
+        assert!(cfg.notify_source_error);
+        assert!(!cfg.compact_mode);
+
+        let secret = "my-super-secret-aiu-token-42";
+        cfg.set_alerts_in_ua_token(secret);
+        assert!(crate::secret_store::is_protected(&cfg.alerts_in_ua_token));
+        let serialized = serde_json::to_string(&cfg).unwrap();
+        assert!(!serialized.contains(secret));
+        assert_eq!(cfg.effective_alerts_in_ua_token(), secret);
     }
 }
 

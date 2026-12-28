@@ -344,6 +344,274 @@ impl D2dContext {
         }
     }
 
+    /// Filled vector icon renderer for all 11 unified [`crate::threat_categories::ThreatIcon`] variants
+    /// matching the crisp silhouette style of the Legend panel.
+    pub fn draw_threat_icon(
+        &self,
+        icon: crate::threat_categories::ThreatIcon,
+        cx: f32,
+        cy: f32,
+        s: f32,
+        col: Rgba,
+        sw: f32,
+    ) {
+        use crate::threat_categories::ThreatIcon;
+        let b = self.brush(col);
+        let h = s * 0.5;
+        unsafe {
+            match icon {
+                ThreatIcon::DeltaDrone => {
+                    // Filled swept delta wing pointing up (Shahed)
+                    let pts = [
+                        (cx, cy - h * 0.90),
+                        (cx + h * 0.80, cy + h * 0.58),
+                        (cx + h * 0.14, cy + h * 0.28),
+                        (cx, cy + h * 0.62),
+                        (cx - h * 0.14, cy + h * 0.28),
+                        (cx - h * 0.80, cy + h * 0.58),
+                    ];
+                    if let Some(g) = self.build_polygon(&pts, true) {
+                        self.dc_rt.FillGeometry(&g, &b, None);
+                    }
+                }
+                ThreatIcon::JetDrone => {
+                    // Sharper swept jet delta with rear notch (Jet Shahed)
+                    let pts = [
+                        (cx, cy - h * 0.92),
+                        (cx + h * 0.72, cy + h * 0.34),
+                        (cx + h * 0.24, cy + h * 0.26),
+                        (cx + h * 0.16, cy + h * 0.64),
+                        (cx, cy + h * 0.42),
+                        (cx - h * 0.16, cy + h * 0.64),
+                        (cx - h * 0.24, cy + h * 0.26),
+                        (cx - h * 0.72, cy + h * 0.34),
+                    ];
+                    if let Some(g) = self.build_polygon(&pts, true) {
+                        self.dc_rt.FillGeometry(&g, &b, None);
+                    }
+                }
+                ThreatIcon::MiniCruise => {
+                    // Compact winged munition with straight mid-wings + tail stabilizer (Banderol)
+                    let pts = [
+                        (cx, cy - h * 0.86),
+                        (cx + h * 0.18, cy - h * 0.48),
+                        (cx + h * 0.18, cy - h * 0.16),
+                        (cx + h * 0.82, cy - h * 0.08),
+                        (cx + h * 0.82, cy + h * 0.14),
+                        (cx + h * 0.18, cy + h * 0.14),
+                        (cx + h * 0.18, cy + h * 0.52),
+                        (cx + h * 0.44, cy + h * 0.66),
+                        (cx + h * 0.44, cy + h * 0.82),
+                        (cx - h * 0.44, cy + h * 0.82),
+                        (cx - h * 0.44, cy + h * 0.66),
+                        (cx - h * 0.18, cy + h * 0.52),
+                        (cx - h * 0.18, cy + h * 0.14),
+                        (cx - h * 0.82, cy + h * 0.14),
+                        (cx - h * 0.82, cy - h * 0.08),
+                        (cx - h * 0.18, cy - h * 0.16),
+                        (cx - h * 0.18, cy - h * 0.48),
+                    ];
+                    if let Some(g) = self.build_polygon(&pts, true) {
+                        self.dc_rt.FillGeometry(&g, &b, None);
+                    }
+                }
+                ThreatIcon::QuadFpv => {
+                    // X-frame arms + 4 filled corner rotors + center hub
+                    let off = h * 0.54;
+                    let rr = h * 0.25;
+                    self.dc_rt.DrawLine(pt(cx - off, cy - off), pt(cx + off, cy + off), &b, sw * 1.15, Some(&self.round_stroke));
+                    self.dc_rt.DrawLine(pt(cx + off, cy - off), pt(cx - off, cy + off), &b, sw * 1.15, Some(&self.round_stroke));
+                    for (rx, ry) in [(-off, -off), (off, -off), (-off, off), (off, off)] {
+                        self.dc_rt.FillEllipse(
+                            &D2D1_ELLIPSE { point: pt(cx + rx, cy + ry), radiusX: rr, radiusY: rr },
+                            &b,
+                        );
+                    }
+                    self.dc_rt.FillEllipse(
+                        &D2D1_ELLIPSE { point: pt(cx, cy), radiusX: h * 0.22, radiusY: h * 0.22 },
+                        &b,
+                    );
+                }
+                ThreatIcon::ReconWing => {
+                    // High-aspect straight glider wing + slender tail boom (Recon UAV)
+                    let pts = [
+                        (cx, cy - h * 0.62),
+                        (cx + h * 0.14, cy - h * 0.22),
+                        (cx + h * 0.92, cy - h * 0.14),
+                        (cx + h * 0.92, cy + h * 0.08),
+                        (cx + h * 0.12, cy + h * 0.08),
+                        (cx + h * 0.12, cy + h * 0.56),
+                        (cx + h * 0.38, cy + h * 0.66),
+                        (cx + h * 0.38, cy + h * 0.80),
+                        (cx - h * 0.38, cy + h * 0.80),
+                        (cx - h * 0.38, cy + h * 0.66),
+                        (cx - h * 0.12, cy + h * 0.56),
+                        (cx - h * 0.12, cy + h * 0.08),
+                        (cx - h * 0.92, cy + h * 0.08),
+                        (cx - h * 0.92, cy - h * 0.14),
+                        (cx - h * 0.14, cy - h * 0.22),
+                    ];
+                    if let Some(g) = self.build_polygon(&pts, true) {
+                        self.dc_rt.FillGeometry(&g, &b, None);
+                    }
+                }
+                ThreatIcon::Aircraft => {
+                    // Filled fighter jet silhouette pointing up
+                    let pts = [
+                        (cx, cy - h * 0.90),
+                        (cx + h * 0.15, cy - h * 0.30),
+                        (cx + h * 0.84, cy + h * 0.20),
+                        (cx + h * 0.84, cy + h * 0.38),
+                        (cx + h * 0.18, cy + h * 0.22),
+                        (cx + h * 0.14, cy + h * 0.52),
+                        (cx + h * 0.44, cy + h * 0.72),
+                        (cx + h * 0.44, cy + h * 0.86),
+                        (cx, cy + h * 0.72),
+                        (cx - h * 0.44, cy + h * 0.86),
+                        (cx - h * 0.44, cy + h * 0.72),
+                        (cx - h * 0.14, cy + h * 0.52),
+                        (cx - h * 0.18, cy + h * 0.22),
+                        (cx - h * 0.84, cy + h * 0.38),
+                        (cx - h * 0.84, cy + h * 0.20),
+                        (cx - h * 0.15, cy - h * 0.30),
+                    ];
+                    if let Some(g) = self.build_polygon(&pts, true) {
+                        self.dc_rt.FillGeometry(&g, &b, None);
+                    }
+                }
+                ThreatIcon::CruiseMissile => {
+                    // Vertical cruise missile with mid-wings and tail fins
+                    let pts = [
+                        (cx, cy - h * 0.90),
+                        (cx + h * 0.16, cy - h * 0.56),
+                        (cx + h * 0.16, cy - h * 0.08),
+                        (cx + h * 0.76, cy + h * 0.12),
+                        (cx + h * 0.76, cy + h * 0.28),
+                        (cx + h * 0.16, cy + h * 0.20),
+                        (cx + h * 0.16, cy + h * 0.58),
+                        (cx + h * 0.42, cy + h * 0.76),
+                        (cx + h * 0.42, cy + h * 0.88),
+                        (cx - h * 0.42, cy + h * 0.88),
+                        (cx - h * 0.42, cy + h * 0.76),
+                        (cx - h * 0.16, cy + h * 0.58),
+                        (cx - h * 0.16, cy + h * 0.20),
+                        (cx - h * 0.76, cy + h * 0.28),
+                        (cx - h * 0.76, cy + h * 0.12),
+                        (cx - h * 0.16, cy - h * 0.08),
+                        (cx - h * 0.16, cy - h * 0.56),
+                    ];
+                    if let Some(g) = self.build_polygon(&pts, true) {
+                        self.dc_rt.FillGeometry(&g, &b, None);
+                    }
+                }
+                ThreatIcon::BallisticArc => {
+                    // Tall ballistic rocket nose-up with rear fins
+                    let pts = [
+                        (cx, cy - h * 0.92),
+                        (cx + h * 0.24, cy - h * 0.44),
+                        (cx + h * 0.24, cy + h * 0.42),
+                        (cx + h * 0.52, cy + h * 0.74),
+                        (cx + h * 0.52, cy + h * 0.88),
+                        (cx + h * 0.18, cy + h * 0.72),
+                        (cx + h * 0.10, cy + h * 0.90),
+                        (cx - h * 0.10, cy + h * 0.90),
+                        (cx - h * 0.18, cy + h * 0.72),
+                        (cx - h * 0.52, cy + h * 0.88),
+                        (cx - h * 0.52, cy + h * 0.74),
+                        (cx - h * 0.24, cy + h * 0.42),
+                        (cx - h * 0.24, cy - h * 0.44),
+                    ];
+                    if let Some(g) = self.build_polygon(&pts, true) {
+                        self.dc_rt.FillGeometry(&g, &b, None);
+                    }
+                }
+                ThreatIcon::HighSpeedChevron => {
+                    // Sharp filled dart/arrowhead pointing up
+                    let pts = [
+                        (cx, cy - h * 0.88),
+                        (cx + h * 0.74, cy + h * 0.72),
+                        (cx, cy + h * 0.34),
+                        (cx - h * 0.74, cy + h * 0.72),
+                    ];
+                    if let Some(g) = self.build_polygon(&pts, true) {
+                        self.dc_rt.FillGeometry(&g, &b, None);
+                    }
+                }
+                ThreatIcon::GuidedBomb => {
+                    // Guided bomb (KAB) nose-DOWN with tail stabilizer on top
+                    let pts = [
+                        (cx - h * 0.36, cy - h * 0.84),
+                        (cx + h * 0.36, cy - h * 0.84),
+                        (cx + h * 0.22, cy - h * 0.56),
+                        (cx + h * 0.24, cy + h * 0.26),
+                        (cx, cy + h * 0.88),
+                        (cx - h * 0.24, cy + h * 0.26),
+                        (cx - h * 0.22, cy - h * 0.56),
+                    ];
+                    if let Some(g) = self.build_polygon(&pts, true) {
+                        self.dc_rt.FillGeometry(&g, &b, None);
+                    }
+                    // Glide wing crossbar
+                    self.dc_rt.DrawLine(
+                        pt(cx - h * 0.44, cy - h * 0.22),
+                        pt(cx + h * 0.44, cy - h * 0.22),
+                        &b,
+                        sw * 1.15,
+                        Some(&self.round_stroke),
+                    );
+                }
+                ThreatIcon::UnknownRadar => {
+                    let r = h * 0.78;
+                    self.dc_rt.FillEllipse(
+                        &D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r, radiusY: r },
+                        &b,
+                    );
+                    let lum = col.r * 0.299 + col.g * 0.587 + col.b * 0.114;
+                    let inner_col = if lum > 0.55 {
+                        Rgba::hex(0x18181b, 1.0)
+                    } else {
+                        Rgba::hex(0xffffff, 1.0)
+                    };
+                    let ib = self.brush(inner_col);
+                    let q_arc = [
+                        (cx - h * 0.24, cy - h * 0.20),
+                        (cx - h * 0.14, cy - h * 0.40),
+                        (cx + h * 0.14, cy - h * 0.40),
+                        (cx + h * 0.24, cy - h * 0.20),
+                        (cx, cy + h * 0.04),
+                        (cx, cy + h * 0.18),
+                    ];
+                    if let Some(g) = self.build_polygon(&q_arc, false) {
+                        self.dc_rt.DrawGeometry(&g, &ib, sw * 1.05, Some(&self.round_stroke));
+                    }
+                    self.dc_rt.FillEllipse(
+                        &D2D1_ELLIPSE { point: pt(cx, cy + h * 0.42), radiusX: sw * 0.58, radiusY: sw * 0.58 },
+                        &ib,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn draw_interception_cross(&self, cx: f32, cy: f32, s: f32, col: Rgba, sw: f32) {
+        let b = self.brush(col);
+        let r = s * 0.36;
+        unsafe {
+            self.dc_rt.DrawLine(pt(cx - r, cy - r), pt(cx + r, cy + r), &b, sw, Some(&self.round_stroke));
+            self.dc_rt.DrawLine(pt(cx + r, cy - r), pt(cx - r, cy + r), &b, sw, Some(&self.round_stroke));
+        }
+    }
+
+    pub fn draw_home_marker(&self, cx: f32, cy: f32, r: f32, light: bool) {
+        let fill = self.brush(if light { Rgba::hex(0x16a34a, 1.0) } else { Rgba::hex(0x4ade80, 1.0) });
+        let ring = self.brush(if light { Rgba::hex(0x111827, 0.9) } else { Rgba::hex(0xffffff, 0.95) });
+        unsafe {
+            let el = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r, radiusY: r };
+            self.dc_rt.FillEllipse(&el, &fill);
+            self.dc_rt.DrawEllipse(&el, &ring, 1.6, Some(&self.round_stroke));
+        }
+    }
+
     pub fn text_fonts_helper() -> (DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT) {
         (
             DWRITE_FONT_WEIGHT_NORMAL,

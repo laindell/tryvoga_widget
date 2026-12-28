@@ -7,6 +7,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use crate::api::{format_duration_lang, AlertLevel, RegionStatus, SimpleDateTime};
 use crate::d2d::{rectf, D2dContext, LayeredSurface};
 use crate::map_renderer::draw_ukraine_map;
+use crate::provider::TerritoryAlertState;
 use crate::regions::region_by_id;
 use crate::taskbar::TaskbarLayout;
 use crate::theme_sync::{Rgba, TaskbarAppearance};
@@ -31,6 +32,7 @@ impl PillRenderer {
         layout: &TaskbarLayout,
         status: &RegionStatus,
         alerts: &HashMap<&'static str, bool>,
+        states: Option<&HashMap<&'static str, TerritoryAlertState>>,
         fetched_at: Option<SimpleDateTime>,
         appearance: &TaskbarAppearance,
         collapsed: bool,
@@ -120,7 +122,7 @@ impl PillRenderer {
             d2d.fill_rr(rectf(r.left + 10.0, r.top + 2.0, (r.right - r.left) - 20.0, 2.8), 1.4, line_col);
             let map_h = ((r.bottom - r.top) * 0.42).clamp(20.0, 28.0);
             let map_rect = rectf(r.left + 4.0, r.top + 7.0, (r.right - r.left) - 8.0, map_h);
-            draw_ukraine_map(d2d, map_rect, alerts, status.region_id, None, None, true, is_light, 2.0, false, false, 1.0, 0.0, 0.0, en);
+            draw_ukraine_map(d2d, map_rect, alerts, states, status.region_id, None, None, true, is_light, 2.0, false, false, 1.0, 0.0, 0.0, en);
 
             let tf = d2d.make_text_format("Segoe UI", 10.0, DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let ty = map_rect.bottom + 1.0;
@@ -155,7 +157,7 @@ impl PillRenderer {
         let compact = (r.bottom - r.top) < 31.0;
         let map_pv = if compact { 2.0 } else { 4.0 };
         let map_rect = rectf(r.left + 9.0, r.top + map_pv, if compact { 40.0 } else { 42.0 }, (r.bottom - r.top) - 2.0 * map_pv);
-        draw_ukraine_map(d2d, map_rect, alerts, status.region_id, None, None, true, is_light, 2.0, false, false, 1.0, 0.0, 0.0, en);
+        draw_ukraine_map(d2d, map_rect, alerts, states, status.region_id, None, None, true, is_light, 2.0, false, false, 1.0, 0.0, 0.0, en);
 
         if region_short.chars().count() > 9 {
             region_short = format!("{}.", region_short.chars().take(8).collect::<String>());

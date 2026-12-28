@@ -2,15 +2,20 @@
 
 mod alerts_in_ua_provider;
 mod api;
+mod background_sync;
 mod config;
 mod d2d;
+mod event_feed;
 mod map_renderer;
 mod neptun_provider;
 mod provider;
 mod provider_manager;
 mod regions;
+mod secret_store;
+mod sqlite;
 mod taskbar;
 mod theme_sync;
+mod threat_categories;
 mod ubilling_provider;
 mod ui_pill;
 mod ui_popup;
@@ -53,13 +58,19 @@ use api::{
     detect_geolocation, evaluate_region_status, fetch_alerts_managed, AlertLevel, AlertSnapshot,
     GeoResult,
 };
+use background_sync::{
+    evaluate_transition_notifications, probe_all_providers, show_tray_notification,
+    BackgroundSyncState, ProviderProbeStatus,
+};
 use config::{
     is_autostart_enabled, log_info, log_warn, read_clipboard_text, set_autostart, to_wide_null,
     WidgetConfig,
 };
 use d2d::D2dContext;
-use map_renderer::{hit_test_multilevel, LodMode, LodThresholds, MapProjection};
+use event_feed::EventFeed;
+use map_renderer::{hit_test_multilevel, MapProjection};
 use regions::{region_by_id, sorted_regions_for_ui_lang};
+use threat_categories::{ThreatCategoryId, ThreatCategoryRegistry};
 use taskbar::{
     apply_no_activate_style, compute_popup_geometry, compute_taskbar_layout, enable_per_monitor_dpi,
     ensure_topmost, get_pill_sample_point_phys, is_fullscreen_app_active, TaskbarLayout,
@@ -67,11 +78,15 @@ use taskbar::{
 use theme_sync::{detect_taskbar_appearance, TaskbarAppearance};
 use ubilling_provider::UbillingSource;
 use ui_pill::PillRenderer;
-use ui_popup::{PopupHit, PopupLayout, PopupState, POPUP_WIDTH};
+use ui_popup::{
+    DropdownItem, PopupDropdown, PopupDropdownKind, PopupHit, PopupLayout, PopupState, PopupTab,
+    POPUP_HEIGHT, POPUP_WIDTH,
+};
 
 const WM_ALERTS_READY: u32 = WM_APP + 1;
 const WM_GEO_READY: u32 = WM_APP + 2;
 const WM_TRAY_ICON: u32 = WM_APP + 3;
+const WM_PROBE_READY: u32 = WM_APP + 4;
 
 const TIMER_POLL: usize = 1;
 const TIMER_MAINTAIN: usize = 2;
@@ -105,9 +120,14 @@ const MENU_FALLBACK_AIU: usize = 158;
 const MENU_FALLBACK_NONE: usize = 159;
 const MENU_REGION_BASE: usize = 1000;
 const MENU_SOURCE_BASE: usize = 2000;
+const MENU_FEED_OBLAST_ALL: usize = 3000;
+const MENU_FEED_OBLAST_BASE: usize = 3001;
+const MENU_FEED_CAT_ALL: usize = 3100;
+const MENU_FEED_CAT_BASE: usize = 3101;
 
 static FETCH_BUSY: AtomicBool = AtomicBool::new(false);
 static GEO_BUSY: AtomicBool = AtomicBool::new(false);
+static PROBE_BUSY: AtomicBool = AtomicBool::new(false);
 
 struct AppState {
     d2d: D2dContext,
@@ -117,6 +137,9 @@ struct AppState {
     layout: TaskbarLayout,
     appearance: TaskbarAppearance,
     snapshot: Option<AlertSnapshot>,
+    feed: EventFeed,
+    sync_state: BackgroundSyncState,
+    probe_results: Vec<ProviderProbeStatus>,
     geo_note: String,
     last_level: Option<AlertLevel>,
     last_popup_close: Instant,
@@ -133,6 +156,8 @@ struct AppState {
     alert_tx: mpsc::Sender<AlertSnapshot>,
     geo_rx: mpsc::Receiver<GeoResult>,
     geo_tx: mpsc::Sender<GeoResult>,
+    probe_rx: mpsc::Receiver<Vec<ProviderProbeStatus>>,
+    probe_tx: mpsc::Sender<Vec<ProviderProbeStatus>>,
     tray_icon: HICON,
     tray_level: Option<AlertLevel>,
 }
@@ -233,6 +258,7 @@ fn render_pill(app: &mut AppState) {
     let status = evaluate_region_status(&app.cfg.region_id, app.snapshot.as_ref(), None);
     let empty = HashMap::new();
     let alerts = app.snapshot.as_ref().map(|s| &s.alerts).unwrap_or(&empty);
+    let states = app.snapshot.as_ref().map(|s| &s.states);
     let fetched = app.snapshot.as_ref().and_then(|s| s.fetched_at);
     let en = app.cfg.is_en();
     app.pill_renderer.render(
@@ -241,6 +267,7 @@ fn render_pill(app: &mut AppState) {
         &app.layout,
         &status,
         alerts,
+        states,
         fetched,
         &app.appearance,
         app.cfg.collapsed,
@@ -264,8 +291,13 @@ fn render_popup(app: &mut AppState) {
     if !app.popup.visible {
         return;
     }
-    let lay = PopupLayout::compute(app.popup.drawer_open, app.popup.show_zoom_reset());
-    let pop_log = compute_popup_geometry(&app.layout, POPUP_WIDTH, lay.h as i32);
+    let lay = PopupLayout::compute(
+        app.cfg.compact_mode,
+        app.layout.screen_log.w,
+        app.layout.screen_log.h,
+        app.popup.show_zoom_reset(),
+    );
+    let pop_log = compute_popup_geometry(&app.layout, lay.w as i32, lay.h as i32);
     let status = evaluate_region_status(&app.cfg.region_id, app.snapshot.as_ref(), None);
     let empty_a = HashMap::new();
     let empty_c = HashMap::new();
@@ -281,6 +313,7 @@ fn render_popup(app: &mut AppState) {
         &app.d2d,
         app.popup_hwnd,
         pop_log,
+        app.layout.screen_log,
         app.layout.dpr,
         app.layout.mon_origin_phys,
         &status,
@@ -295,7 +328,28 @@ fn render_popup(app: &mut AppState) {
         &app.cfg,
         &app.appearance,
         &app.geo_note,
+        &app.feed,
+        &app.probe_results,
+        PROBE_BUSY.load(Ordering::SeqCst),
     );
+}
+
+fn trigger_probe(app: &mut AppState) {
+    if PROBE_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let tx = app.probe_tx.clone();
+    let hwnd_raw = app.pill_hwnd.0 as isize;
+    let cfg_clone = app.cfg.clone();
+    render_popup(app);
+    thread::spawn(move || {
+        let res = probe_all_providers(&cfg_clone);
+        let _ = tx.send(res);
+        PROBE_BUSY.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_PROBE_READY, WPARAM(0), LPARAM(0));
+        }
+    });
 }
 
 fn render_all(app: &mut AppState) {
@@ -430,6 +484,88 @@ fn apply_action_menu_outside(cmd: usize) {
     }
 }
 
+fn open_popup_dropdown(app: &mut AppState, kind: PopupDropdownKind, anchor: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F) {
+    let en = app.cfg.is_en();
+    let mut items = Vec::new();
+    match kind {
+        PopupDropdownKind::Region => {
+            for (idx, reg) in sorted_regions_for_ui_lang(en).iter().enumerate() {
+                items.push(DropdownItem {
+                    label: reg.display_name(en).to_string(),
+                    checked: reg.id == app.cfg.region_id,
+                    action_id: MENU_REGION_BASE + idx,
+                });
+            }
+        }
+        PopupDropdownKind::Source => {
+            let active_src = UbillingSource::from_key_or_default(&app.cfg.ubilling_source);
+            let is_ub = app.cfg.provider == "ubilling";
+            items.push(DropdownItem {
+                label: if en { "NEPTUN (oblasts + districts)" } else { "NEPTUN (області + райони)" }.to_string(),
+                checked: app.cfg.provider == "neptun",
+                action_id: MENU_PROVIDER_NEPTUN,
+            });
+            items.push(DropdownItem {
+                label: "Alerts.in.ua (API v2)".to_string(),
+                checked: app.cfg.provider == "alerts_in_ua",
+                action_id: MENU_PROVIDER_AIU,
+            });
+            for (idx, &src) in UbillingSource::ALL.iter().enumerate() {
+                items.push(DropdownItem {
+                    label: src.menu_label(en).to_string(),
+                    checked: is_ub && src == active_src,
+                    action_id: MENU_SOURCE_BASE + idx,
+                });
+            }
+        }
+        PopupDropdownKind::Fallback => {
+            let fb = app.cfg.fallback_provider.as_str();
+            items.push(DropdownItem { label: "NEPTUN".to_string(), checked: fb == "neptun", action_id: MENU_FALLBACK_NEPTUN });
+            items.push(DropdownItem { label: "Ubilling".to_string(), checked: fb == "ubilling", action_id: MENU_FALLBACK_UBILLING });
+            items.push(DropdownItem { label: "Alerts.in.ua".to_string(), checked: fb == "alerts_in_ua", action_id: MENU_FALLBACK_AIU });
+            items.push(DropdownItem { label: if en { "Disabled" } else { "Вимкнено" }.to_string(), checked: fb == "none", action_id: MENU_FALLBACK_NONE });
+        }
+        PopupDropdownKind::FeedOblast => {
+            let cur = app.popup.feed_filter.oblast_widget_id.as_deref();
+            items.push(DropdownItem { label: if en { "All regions" } else { "Усі області" }.to_string(), checked: cur.is_none(), action_id: MENU_FEED_OBLAST_ALL });
+            for (idx, reg) in sorted_regions_for_ui_lang(en).iter().enumerate() {
+                items.push(DropdownItem {
+                    label: reg.display_name(en).to_string(),
+                    checked: cur == Some(reg.id),
+                    action_id: MENU_FEED_OBLAST_BASE + idx,
+                });
+            }
+        }
+        PopupDropdownKind::FeedCategory => {
+            let cur = app.popup.feed_filter.category;
+            items.push(DropdownItem { label: if en { "All categories" } else { "Усі категорії" }.to_string(), checked: cur.is_none(), action_id: MENU_FEED_CAT_ALL });
+            let reg = ThreatCategoryRegistry::global();
+            for (idx, &cat) in ThreatCategoryId::ALL.iter().enumerate() {
+                items.push(DropdownItem {
+                    label: reg.get(cat).display_name(en).to_string(),
+                    checked: cur == Some(cat),
+                    action_id: MENU_FEED_CAT_BASE + idx,
+                });
+            }
+        }
+    }
+    let selected_pos = items.iter().position(|it| it.checked).unwrap_or(0);
+    let max_vis = PopupDropdown::MAX_VISIBLE;
+    let scroll = if selected_pos >= max_vis {
+        (selected_pos - max_vis / 2).min(items.len().saturating_sub(max_vis))
+    } else {
+        0
+    };
+    app.popup.dropdown = Some(PopupDropdown {
+        kind,
+        anchor,
+        items,
+        scroll,
+        hovered_idx: Some(selected_pos),
+    });
+    render_popup(app);
+}
+
 fn apply_action_menu(app: &mut AppState, cmd: usize) {
     match cmd {
         MENU_COLLAPSE => {
@@ -492,7 +628,7 @@ fn apply_action_menu(app: &mut AppState, cmd: usize) {
         }
         MENU_TOKEN_PASTE => {
             if let Some(tok) = read_clipboard_text() {
-                app.cfg.alerts_in_ua_token = tok;
+                app.cfg.set_alerts_in_ua_token(&tok);
                 app.cfg.save();
                 app.rate_limit_until = None;
                 trigger_fetch(app);
@@ -551,6 +687,33 @@ fn apply_action_menu(app: &mut AppState, cmd: usize) {
             render_all(app);
         }
         MENU_QUIT => {}
+        c if c == MENU_FEED_OBLAST_ALL => {
+            app.popup.feed_filter.oblast_widget_id = None;
+            app.popup.feed_scroll = 0;
+            render_popup(app);
+        }
+        c if (MENU_FEED_OBLAST_BASE..MENU_FEED_CAT_ALL).contains(&c) => {
+            let idx = c - MENU_FEED_OBLAST_BASE;
+            let regs = sorted_regions_for_ui_lang(app.cfg.is_en());
+            if let Some(r) = regs.get(idx) {
+                app.popup.feed_filter.oblast_widget_id = Some(r.id.to_string());
+                app.popup.feed_scroll = 0;
+                render_popup(app);
+            }
+        }
+        c if c == MENU_FEED_CAT_ALL => {
+            app.popup.feed_filter.category = None;
+            app.popup.feed_scroll = 0;
+            render_popup(app);
+        }
+        c if c >= MENU_FEED_CAT_BASE => {
+            let idx = c - MENU_FEED_CAT_BASE;
+            if let Some(&cat) = ThreatCategoryId::ALL.get(idx) {
+                app.popup.feed_filter.category = Some(cat);
+                app.popup.feed_scroll = 0;
+                render_popup(app);
+            }
+        }
         c if c >= MENU_SOURCE_BASE => {
             let idx = c - MENU_SOURCE_BASE;
             if let Some(&src) = UbillingSource::ALL.get(idx) {
@@ -818,6 +981,120 @@ fn show_source_dropdown(popup_hwnd: HWND, anchor_x_phys: i32, anchor_y_phys: i32
     }
 }
 
+fn show_feed_oblast_dropdown(popup_hwnd: HWND, anchor_x_phys: i32, anchor_y_phys: i32) {
+    let info = with_app(|a| {
+        a.menu_open = true;
+        (a.popup.feed_filter.oblast_widget_id.clone(), a.cfg.is_en())
+    });
+    let Some((cur_id, en)) = info else { return };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let all_w = to_wide_null(if en { "All regions" } else { "Усі області" });
+        let all_flags = MF_STRING | if cur_id.is_none() { MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, all_flags, MENU_FEED_OBLAST_ALL, PCWSTR(all_w.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let regs = sorted_regions_for_ui_lang(en);
+        for (idx, reg) in regs.iter().enumerate() {
+            let w = to_wide_null(reg.display_name(en));
+            let flags = MF_STRING | if cur_id.as_deref() == Some(reg.id) { MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, MENU_FEED_OBLAST_BASE + idx, PCWSTR(w.as_ptr()));
+        }
+        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_LEFTALIGN).0, anchor_x_phys, anchor_y_phys, popup_hwnd, None);
+        let _ = DestroyMenu(menu);
+        with_app(|a| {
+            a.menu_open = false;
+            if cmd.0 == MENU_FEED_OBLAST_ALL as i32 {
+                a.popup.feed_filter.oblast_widget_id = None;
+                a.popup.feed_scroll = 0;
+                render_popup(a);
+            } else if cmd.0 >= MENU_FEED_OBLAST_BASE as i32 {
+                let idx = (cmd.0 as usize) - MENU_FEED_OBLAST_BASE;
+                if let Some(r) = regs.get(idx) {
+                    a.popup.feed_filter.oblast_widget_id = Some(r.id.to_string());
+                    a.popup.feed_scroll = 0;
+                    render_popup(a);
+                }
+            }
+        });
+        if let Some(ph) = with_app(|a| if a.popup.visible { Some(a.popup_hwnd) } else { None }).flatten() {
+            let _ = SetForegroundWindow(ph);
+        }
+    }
+}
+
+fn show_feed_category_dropdown(popup_hwnd: HWND, anchor_x_phys: i32, anchor_y_phys: i32) {
+    let info = with_app(|a| {
+        a.menu_open = true;
+        (a.popup.feed_filter.category, a.cfg.is_en())
+    });
+    let Some((cur_cat, en)) = info else { return };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let all_w = to_wide_null(if en { "All categories" } else { "Усі категорії" });
+        let all_flags = MF_STRING | if cur_cat.is_none() { MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, all_flags, MENU_FEED_CAT_ALL, PCWSTR(all_w.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let reg = ThreatCategoryRegistry::global();
+        for (idx, &cat) in ThreatCategoryId::ALL.iter().enumerate() {
+            let spec = reg.get(cat);
+            let w = to_wide_null(spec.display_name(en));
+            let flags = MF_STRING | if cur_cat == Some(cat) { MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, MENU_FEED_CAT_BASE + idx, PCWSTR(w.as_ptr()));
+        }
+        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_LEFTALIGN).0, anchor_x_phys, anchor_y_phys, popup_hwnd, None);
+        let _ = DestroyMenu(menu);
+        with_app(|a| {
+            a.menu_open = false;
+            if cmd.0 == MENU_FEED_CAT_ALL as i32 {
+                a.popup.feed_filter.category = None;
+                a.popup.feed_scroll = 0;
+                render_popup(a);
+            } else if cmd.0 >= MENU_FEED_CAT_BASE as i32 {
+                let idx = (cmd.0 as usize) - MENU_FEED_CAT_BASE;
+                if let Some(&cat) = ThreatCategoryId::ALL.get(idx) {
+                    a.popup.feed_filter.category = Some(cat);
+                    a.popup.feed_scroll = 0;
+                    render_popup(a);
+                }
+            }
+        });
+        if let Some(ph) = with_app(|a| if a.popup.visible { Some(a.popup_hwnd) } else { None }).flatten() {
+            let _ = SetForegroundWindow(ph);
+        }
+    }
+}
+
+fn show_fallback_dropdown(popup_hwnd: HWND, anchor_x_phys: i32, anchor_y_phys: i32) {
+    let info = with_app(|a| {
+        a.menu_open = true;
+        (a.cfg.fallback_provider.clone(), a.cfg.is_en())
+    });
+    let Some((cur_fb, en)) = info else { return };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let add_fb = |id, label: &str, checked: bool| {
+            let w = to_wide_null(label);
+            let flags = MF_STRING | if checked { MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
+        };
+        add_fb(MENU_FALLBACK_NEPTUN, "NEPTUN", cur_fb == "neptun");
+        add_fb(MENU_FALLBACK_UBILLING, "Ubilling", cur_fb == "ubilling");
+        add_fb(MENU_FALLBACK_AIU, "Alerts.in.ua", cur_fb == "alerts_in_ua");
+        add_fb(MENU_FALLBACK_NONE, if en { "Disabled" } else { "Вимкнено" }, cur_fb == "none");
+        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_LEFTALIGN).0, anchor_x_phys, anchor_y_phys, popup_hwnd, None);
+        let _ = DestroyMenu(menu);
+        with_app(|a| {
+            a.menu_open = false;
+        });
+        if cmd.0 > 0 {
+            apply_action_menu_outside(cmd.0 as usize);
+        }
+        if let Some(ph) = with_app(|a| if a.popup.visible { Some(a.popup_hwnd) } else { None }).flatten() {
+            let _ = SetForegroundWindow(ph);
+        }
+    }
+}
+
 fn show_region_dropdown(popup_hwnd: HWND, anchor_x_phys: i32, anchor_y_phys: i32) {
     let info = with_app(|a| {
         a.menu_open = true;
@@ -854,10 +1131,15 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let is_first = a.snapshot.is_none();
                     let active_cnt = snap.states.values().filter(|s| s.is_alert()).count();
                     let err_opt = snap.error.clone();
-                    if let Some(sec) = snap.rate_limit_retry_after_sec {
+                    let retry_after = snap.rate_limit_retry_after_sec;
+                    if let Some(sec) = retry_after {
                         a.rate_limit_until = Some(Instant::now() + Duration::from_secs(sec.clamp(15, 600)));
                     } else if snap.error.is_none() {
                         a.rate_limit_until = None;
+                    }
+                    a.sync_state.record_snapshot(&snap);
+                    if snap.error.is_none() && a.cfg.show_info_feed {
+                        let _ = a.feed.record_snapshot_diff(a.snapshot.as_ref(), &snap);
                     }
                     a.snapshot = Some(snap);
                     let st = evaluate_region_status(&a.cfg.region_id, a.snapshot.as_ref(), None);
@@ -868,12 +1150,45 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                             log_info(&format!("Alerts updated: {active_cnt} active"));
                         }
                     }
-                    if st.level == AlertLevel::Alert && prev_level != Some(AlertLevel::Alert) && a.cfg.sound_enabled {
-                        play_alert_sound();
+                    if let Some(ref cur_snap) = a.snapshot {
+                        let actions = evaluate_transition_notifications(
+                            prev_level,
+                            &st,
+                            cur_snap,
+                            &a.cfg,
+                            &mut a.sync_state,
+                            Instant::now(),
+                        );
+                        for act in actions {
+                            if act.play_siren {
+                                play_alert_sound();
+                            }
+                            if !act.title.is_empty() || !act.body.is_empty() {
+                                show_tray_notification(
+                                    a.pill_hwnd,
+                                    &act.title,
+                                    &act.body,
+                                    act.kind == background_sync::NotificationKind::SourceError,
+                                );
+                            }
+                        }
+                    }
+                    let next_poll = a.sync_state.compute_next_poll_sec(a.cfg.effective_poll_interval_sec(), retry_after);
+                    unsafe {
+                        let _ = SetTimer(a.pill_hwnd, TIMER_POLL, next_poll * 1000, None);
                     }
                     a.last_level = Some(st.level);
                     render_all(a);
                 }
+            });
+            LRESULT(0)
+        }
+        WM_PROBE_READY => {
+            with_app(|a| {
+                while let Ok(res) = a.probe_rx.try_recv() {
+                    a.probe_results = res;
+                }
+                render_popup(a);
             });
             LRESULT(0)
         }
@@ -1075,15 +1390,26 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
         WM_KEYDOWN => {
             let vk = wparam.0 as u32;
             if vk == 0x1B /* VK_ESCAPE */ {
-                request_close_popup();
+                let closed_dd = with_app(|a| {
+                    if a.popup.dropdown.take().is_some() {
+                        render_popup(a);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if !closed_dd {
+                    request_close_popup();
+                }
             } else {
                 with_app(|a| match vk {
                     0xBB /* VK_OEM_PLUS */ | 0x6B /* VK_ADD */ => {
-                        a.popup.set_zoom(a.popup.zoom * 1.25, None);
+                        a.popup.set_zoom(a.popup.zoom * 1.25, None, a.cfg.compact_mode, a.layout.screen_log.w, a.layout.screen_log.h);
                         render_popup(a);
                     }
                     0xBD /* VK_OEM_MINUS */ | 0x6D /* VK_SUBTRACT */ => {
-                        a.popup.set_zoom(a.popup.zoom / 1.25, None);
+                        a.popup.set_zoom(a.popup.zoom / 1.25, None, a.cfg.compact_mode, a.layout.screen_log.w, a.layout.screen_log.h);
                         render_popup(a);
                     }
                     0x30 /* '0' */ | 0x60 /* VK_NUMPAD0 */ => {
@@ -1099,6 +1425,29 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f64;
             if delta.abs() > 0.0 {
                 with_app(|a| {
+                    let lay = PopupLayout::compute(a.cfg.compact_mode, a.layout.screen_log.w, a.layout.screen_log.h, a.popup.show_zoom_reset());
+                    if let Some(ref mut dd) = a.popup.dropdown {
+                        let max_s = dd.max_scroll(lay.w, lay.h);
+                        if delta > 0.0 {
+                            dd.scroll = dd.scroll.saturating_sub(1);
+                        } else {
+                            dd.scroll = (dd.scroll + 1).min(max_s);
+                        }
+                        render_popup(a);
+                        return;
+                    }
+                    if a.popup.active_tab == PopupTab::Feed {
+                        if delta > 0.0 {
+                            a.popup.feed_scroll = a.popup.feed_scroll.saturating_sub(1);
+                        } else {
+                            a.popup.feed_scroll = a.popup.feed_scroll.saturating_add(1);
+                        }
+                        render_popup(a);
+                        return;
+                    }
+                    if a.popup.active_tab != PopupTab::Map {
+                        return;
+                    }
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     let mut r = windows::Win32::Foundation::RECT::default();
@@ -1106,7 +1455,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     let lx = (pt.x - r.left) as f32 / a.layout.dpr;
                     let ly = (pt.y - r.top) as f32 / a.layout.dpr;
                     let factor = 1.18f64.powf(delta / 120.0);
-                    a.popup.set_zoom(a.popup.zoom * factor, Some((lx, ly)));
+                    a.popup.set_zoom(a.popup.zoom * factor, Some((lx, ly)), a.cfg.compact_mode, a.layout.screen_log.w, a.layout.screen_log.h);
                     render_popup(a);
                 });
             }
@@ -1126,18 +1475,43 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     if a.popup.drag_moved {
                         a.popup.pan_x += (x - a.popup.drag_last.0) as f64;
                         a.popup.pan_y += (y - a.popup.drag_last.1) as f64;
-                        a.popup.clamp_pan();
+                        a.popup.clamp_pan(a.cfg.compact_mode, a.layout.screen_log.w, a.layout.screen_log.h);
                         render_popup(a);
                     }
                     a.popup.drag_last = (x, y);
                     return;
                 }
-                let lay = PopupLayout::compute(a.popup.drawer_open, a.popup.show_zoom_reset());
-                let new_hit = lay.hit_test(x, y, a.popup.drawer_open, a.popup.show_zoom_reset());
+                let lay = PopupLayout::compute(a.cfg.compact_mode, a.layout.screen_log.w, a.layout.screen_log.h, a.popup.show_zoom_reset());
+                if let Some(ref mut dd) = a.popup.dropdown {
+                    let new_hov = dd.hit_test_item(x, y, lay.w, lay.h);
+                    if new_hov != dd.hovered_idx {
+                        dd.hovered_idx = new_hov;
+                        render_popup(a);
+                    }
+                    if let Ok(cur) = LoadCursorW(None, if new_hov.is_some() { IDC_HAND } else { IDC_ARROW }) {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(cur);
+                    }
+                    return;
+                }
+                let new_hit = lay.hit_test(x, y, a.popup.active_tab, a.popup.show_zoom_reset());
                 let hit_changed = new_hit != a.popup.hover_hit;
                 a.popup.hover_hit = new_hit;
+                let has_dist_st = a
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.provider_response.as_ref())
+                    .map(|pr| a.popup.map_data.districts.iter().any(|d| pr.records.contains_key(&d.id)))
+                    .unwrap_or(false);
                 let map_changed = if new_hit == PopupHit::Map {
-                    a.popup.update_hover_map(x, y)
+                    a.popup.update_hover_map(
+                        x,
+                        y,
+                        a.cfg.compact_mode,
+                        a.layout.screen_log.w,
+                        a.layout.screen_log.h,
+                        a.cfg.district_detail_overview,
+                        has_dist_st,
+                    )
                 } else {
                     let had = a.popup.hover_region.is_some()
                         || a.popup.hover_neighbor.is_some()
@@ -1162,39 +1536,106 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                 None,
                 Close,
                 Quit(HWND),
-                RegionDd(i32, i32),
-                SourceDd(i32, i32),
             }
             let out = with_app(|a| {
                 let (x, y) = mouse_xy(lparam, a.layout.dpr);
-                let lay = PopupLayout::compute(a.popup.drawer_open, a.popup.show_zoom_reset());
-                let hit = lay.hit_test(x, y, a.popup.drawer_open, a.popup.show_zoom_reset());
+                let lay = PopupLayout::compute(a.cfg.compact_mode, a.layout.screen_log.w, a.layout.screen_log.h, a.popup.show_zoom_reset());
+                if let Some(dd) = a.popup.dropdown.take() {
+                    if let Some(idx) = dd.hit_test_item(x, y, lay.w, lay.h) {
+                        if let Some(item) = dd.items.get(idx) {
+                            let act = item.action_id;
+                            apply_action_menu(a, act);
+                            return ClickOut::None;
+                        }
+                    }
+                    render_popup(a);
+                    return ClickOut::None;
+                }
+                let hit = lay.hit_test(x, y, a.popup.active_tab, a.popup.show_zoom_reset());
                 match hit {
                     PopupHit::Close => ClickOut::Close,
-                    PopupHit::ZoomIn => { a.popup.set_zoom(a.popup.zoom * 1.25, None); render_popup(a); ClickOut::None }
-                    PopupHit::ZoomOut => { a.popup.set_zoom(a.popup.zoom / 1.25, None); render_popup(a); ClickOut::None }
-                    PopupHit::ZoomReset => { a.popup.reset_view(); render_popup(a); ClickOut::None }
-                    PopupHit::SettingsToggle => {
-                        a.popup.drawer_open = !a.popup.drawer_open;
+                    PopupHit::FeedToggle => {
+                        a.popup.toggle_tab(PopupTab::Feed);
                         render_popup(a);
                         ClickOut::None
                     }
+                    PopupHit::LegendToggle => {
+                        a.popup.toggle_tab(PopupTab::Legend);
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::SettingsToggle => {
+                        a.popup.toggle_tab(PopupTab::Settings);
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::FeedFilterOblast => {
+                        open_popup_dropdown(a, PopupDropdownKind::FeedOblast, lay.feed_filter_oblast);
+                        ClickOut::None
+                    }
+                    PopupHit::FeedFilterCategory => {
+                        open_popup_dropdown(a, PopupDropdownKind::FeedCategory, lay.feed_filter_cat);
+                        ClickOut::None
+                    }
+                    PopupHit::FeedMarkAllRead => {
+                        let _ = a.feed.mark_all_read();
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::FeedItem(idx) => {
+                        if let Some(eid) = a.popup.visible_feed_ids.get(idx).cloned() {
+                            let rows = a.feed.query(&a.popup.feed_filter);
+                            if let Some(ev) = rows.iter().find(|e| e.event_id == eid) {
+                                if ev.is_read {
+                                    let _ = a.feed.mark_unread(&eid);
+                                } else {
+                                    let _ = a.feed.mark_read(&eid);
+                                }
+                            }
+                            render_popup(a);
+                        }
+                        ClickOut::None
+                    }
+                    PopupHit::ZoomIn => { a.popup.set_zoom(a.popup.zoom * 1.25, None, a.cfg.compact_mode, a.layout.screen_log.w, a.layout.screen_log.h); render_popup(a); ClickOut::None }
+                    PopupHit::ZoomOut => { a.popup.set_zoom(a.popup.zoom / 1.25, None, a.cfg.compact_mode, a.layout.screen_log.w, a.layout.screen_log.h); render_popup(a); ClickOut::None }
+                    PopupHit::ZoomReset => { a.popup.reset_view(); render_popup(a); ClickOut::None }
                     PopupHit::RegionCombo => {
-                        let mut r = windows::Win32::Foundation::RECT::default();
-                        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut r);
-                        ClickOut::RegionDd(
-                            r.left + (lay.region_combo.left * a.layout.dpr).round() as i32,
-                            r.top + (lay.region_combo.bottom * a.layout.dpr).round() as i32,
-                        )
+                        open_popup_dropdown(a, PopupDropdownKind::Region, lay.region_combo);
+                        ClickOut::None
                     }
                     PopupHit::SourceCombo => {
-                        let mut r = windows::Win32::Foundation::RECT::default();
-                        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut r);
-                        ClickOut::SourceDd(
-                            r.left + (lay.source_combo.left * a.layout.dpr).round() as i32,
-                            r.top + (lay.source_combo.bottom * a.layout.dpr).round() as i32,
-                        )
+                        open_popup_dropdown(a, PopupDropdownKind::Source, lay.source_combo);
+                        ClickOut::None
                     }
+                    PopupHit::ModeToggle => {
+                        a.cfg.selection_mode = if a.cfg.selection_mode == "manual" { "auto" } else { "manual" }.to_string();
+                        a.cfg.save();
+                        trigger_fetch(a);
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::FallbackCombo => {
+                        open_popup_dropdown(a, PopupDropdownKind::Fallback, lay.fallback_combo);
+                        ClickOut::None
+                    }
+                    PopupHit::PollDec => {
+                        let min_p = config::min_poll_interval_for_provider(&a.cfg.provider);
+                        a.cfg.poll_interval_sec = a.cfg.poll_interval_sec.saturating_sub(5).max(min_p);
+                        a.cfg.save();
+                        let _ = SetTimer(a.pill_hwnd, TIMER_POLL, a.cfg.effective_poll_interval_sec() * 1000, None);
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::PollInc => {
+                        a.cfg.poll_interval_sec = (a.cfg.poll_interval_sec + 5).min(300);
+                        a.cfg.save();
+                        let _ = SetTimer(a.pill_hwnd, TIMER_POLL, a.cfg.effective_poll_interval_sec() * 1000, None);
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::TokenPaste => { apply_action_menu(a, MENU_TOKEN_PASTE); ClickOut::None }
+                    PopupHit::TokenClear => { apply_action_menu(a, MENU_TOKEN_CLEAR); ClickOut::None }
+                    PopupHit::TestConnection => { trigger_probe(a); ClickOut::None }
                     PopupHit::AutoGeo => {
                         a.cfg.auto_geo = !a.cfg.auto_geo;
                         a.cfg.save();
@@ -1213,6 +1654,49 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     PopupHit::ThemeLight => { a.cfg.popup_theme = "light".into(); a.cfg.save(); render_all(a); ClickOut::None }
                     PopupHit::NudgeLeft => { apply_action_menu(a, MENU_NUDGE_INC); ClickOut::None }
                     PopupHit::NudgeRight => { apply_action_menu(a, MENU_NUDGE_DEC); ClickOut::None }
+                    PopupHit::ChkDistrictOverview => {
+                        a.cfg.district_detail_overview = !a.cfg.district_detail_overview;
+                        a.cfg.save();
+                        trigger_fetch(a);
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::ChkShelters => {
+                        a.cfg.show_shelters = !a.cfg.show_shelters;
+                        a.cfg.save();
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::ChkInfoFeed => {
+                        a.cfg.show_info_feed = !a.cfg.show_info_feed;
+                        a.cfg.save();
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::ChkNotifyAlert => {
+                        a.cfg.notify_official_alert = !a.cfg.notify_official_alert;
+                        a.cfg.save();
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::ChkNotifyStatus => {
+                        a.cfg.notify_status_change = !a.cfg.notify_status_change;
+                        a.cfg.save();
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::ChkNotifyError => {
+                        a.cfg.notify_source_error = !a.cfg.notify_source_error;
+                        a.cfg.save();
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::ChkCompact => {
+                        a.cfg.compact_mode = !a.cfg.compact_mode;
+                        a.cfg.save();
+                        render_popup(a);
+                        ClickOut::None
+                    }
                     PopupHit::ChkSound => {
                         a.cfg.sound_enabled = !a.cfg.sound_enabled;
                         a.cfg.save();
@@ -1240,8 +1724,6 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                 ClickOut::None => {}
                 ClickOut::Close => request_close_popup(),
                 ClickOut::Quit(ph) => { let _ = DestroyWindow(ph); }
-                ClickOut::RegionDd(ax, ay) => show_region_dropdown(hwnd, ax, ay),
-                ClickOut::SourceDd(ax, ay) => show_source_dropdown(hwnd, ax, ay),
             }
             LRESULT(0)
         }
@@ -1254,7 +1736,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     a.popup.drag_moved = false;
                     if !was_drag {
                         let (x, y) = mouse_xy(lparam, a.layout.dpr);
-                        let lay = PopupLayout::compute(a.popup.drawer_open, a.popup.show_zoom_reset());
+                        let lay = PopupLayout::compute(a.cfg.compact_mode, a.layout.screen_log.w, a.layout.screen_log.h, a.popup.show_zoom_reset());
                         let inner = rectf(
                             lay.map_rect.left + 1.0,
                             lay.map_rect.top + 1.0,
@@ -1271,11 +1753,13 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                             a.popup.pan_x,
                             a.popup.pan_y,
                         );
-                        let active_level = a.popup.map_data.active_level_for_zoom(
-                            a.popup.zoom,
-                            LodThresholds::default(),
-                            LodMode::Auto,
-                        );
+                        let has_dist_st = a
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.provider_response.as_ref())
+                            .map(|pr| a.popup.map_data.districts.iter().any(|d| pr.records.contains_key(&d.id)))
+                            .unwrap_or(false);
+                        let active_level = a.popup.effective_hit_level(a.cfg.district_detail_overview, has_dist_st);
                         if let Some(hit) = hit_test_multilevel(&a.popup.map_data, x, y, &proj, active_level) {
                             a.popup.map_interaction.select_territory(&a.popup.map_data, &hit.id);
                             let wid_opt = hit
@@ -1402,7 +1886,7 @@ fn main() {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             POPUP_WIDTH,
-            ui_popup::POPUP_HEIGHT_BASE,
+            POPUP_HEIGHT,
             HWND::default(),
             None,
             hinst,
@@ -1414,6 +1898,18 @@ fn main() {
         let appearance = detect_taskbar_appearance(sx, sy, is_v);
         let (alert_tx, alert_rx) = mpsc::channel();
         let (geo_tx, geo_rx) = mpsc::channel();
+        let (probe_tx, probe_rx) = mpsc::channel();
+
+        let feed = match EventFeed::open(&config::get_events_db_path()) {
+            Ok(f) => {
+                log_info(&format!("EventFeed SQLite ready (v{})", f.sqlite_version()));
+                f
+            }
+            Err(e) => {
+                log_warn(&format!("Failed to open events SQLite DB ({e}); falling back to in-memory"));
+                EventFeed::open_in_memory().expect("in-memory sqlite fallback")
+            }
+        };
 
         let mut state = AppState {
             d2d,
@@ -1423,6 +1919,9 @@ fn main() {
             layout,
             appearance,
             snapshot: None,
+            feed,
+            sync_state: BackgroundSyncState::default(),
+            probe_results: Vec::new(),
             geo_note: String::new(),
             last_level: None,
             last_popup_close: Instant::now() - Duration::from_secs(1),
@@ -1439,6 +1938,8 @@ fn main() {
             alert_tx,
             geo_rx,
             geo_tx,
+            probe_rx,
+            probe_tx,
             tray_icon: HICON::default(),
             tray_level: None,
         };

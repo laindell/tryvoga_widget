@@ -18,23 +18,40 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use crate::api::{format_duration_lang, AlertLevel, RegionStatus, SimpleDateTime};
-use crate::config::WidgetConfig;
+use crate::background_sync::ProviderProbeStatus;
+use crate::config::{get_shelters_path, WidgetConfig};
 use crate::d2d::{pt, rectf, D2dContext, LayeredSurface};
+use crate::event_feed::{format_relative_time, EventFeed, EventFilter, EventStatus};
 use crate::map_renderer::{
-    build_status_map_from_oblast_alerts, draw_multilevel_map, hit_test_multilevel,
-    hit_test_neighbor, AdminLevel, LodMode, LodThresholds, MapInteractionState, MapProjection,
-    MapRenderOptions, MultiLevelMapData, DEFAULT_SIMPLIFY_TOLERANCES, MAX_MAP_ZOOM, MIN_MAP_ZOOM,
+    build_status_map_from_oblast_alerts, draw_map_overlays, draw_multilevel_map,
+    hit_test_multilevel, hit_test_neighbor, load_local_shelters, AdminLevel, LodMode,
+    LodThresholds, MapInteractionState, MapOverlayItem, MapProjection, MapRenderOptions,
+    MultiLevelMapData, ShelterPoint, TerritoryStatus, DEFAULT_SIMPLIFY_TOLERANCES, MAX_MAP_ZOOM,
+    MIN_MAP_ZOOM,
 };
 use crate::provider::{ProviderResponse, TerritoryAlertState};
 use crate::regions::{country_display, neighbors_of, region_by_id};
 use crate::taskbar::LogRect;
 use crate::theme_sync::{resolve_popup_surface, PopupSurface, Rgba, TaskbarAppearance};
+use crate::threat_categories::{ThreatCategoryId, ThreatCategoryRegistry};
 use crate::ubilling_provider::UbillingSource;
 use crate::wash::{generate_wash_bgra, wash_grid_size};
 
 pub const POPUP_WIDTH: i32 = 690;
-pub const POPUP_HEIGHT_BASE: i32 = 524;
-pub const POPUP_HEIGHT_DRAWER: i32 = 652;
+pub const POPUP_HEIGHT: i32 = 524;
+pub const POPUP_WIDTH_COMPACT: i32 = 560;
+pub const POPUP_HEIGHT_COMPACT: i32 = 452;
+
+pub const FEED_ROW_HEIGHT: f32 = 56.0;
+pub const FEED_ROW_GAP: f32 = 4.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupTab {
+    Map,
+    Feed,
+    Legend,
+    Settings,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupHit {
@@ -44,9 +61,24 @@ pub enum PopupHit {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    FeedToggle,
+    LegendToggle,
     SettingsToggle,
+    // Feed controls
+    FeedFilterOblast,
+    FeedFilterCategory,
+    FeedMarkAllRead,
+    FeedItem(usize),
+    // Settings controls
     RegionCombo,
     SourceCombo,
+    ModeToggle,
+    FallbackCombo,
+    PollDec,
+    PollInc,
+    TokenPaste,
+    TokenClear,
+    TestConnection,
     AutoGeo,
     Refresh,
     ThemeAuto,
@@ -55,12 +87,114 @@ pub enum PopupHit {
     ThemeLight,
     NudgeLeft,
     NudgeRight,
+    ChkDistrictOverview,
+    ChkShelters,
+    ChkInfoFeed,
+    ChkNotifyAlert,
+    ChkNotifyStatus,
+    ChkNotifyError,
     ChkSound,
     ChkCollapse,
     ChkAutostart,
+    ChkCompact,
     LangUk,
     LangEn,
     Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupDropdownKind {
+    Region,
+    Source,
+    Fallback,
+    FeedOblast,
+    FeedCategory,
+}
+
+#[derive(Debug, Clone)]
+pub struct DropdownItem {
+    pub label: String,
+    pub checked: bool,
+    pub action_id: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PopupDropdown {
+    pub kind: PopupDropdownKind,
+    pub anchor: D2D_RECT_F,
+    pub items: Vec<DropdownItem>,
+    pub scroll: usize,
+    pub hovered_idx: Option<usize>,
+}
+
+impl PopupDropdown {
+    pub const ROW_HEIGHT: f32 = 26.0;
+    pub const PAD_Y: f32 = 6.0;
+    pub const MAX_VISIBLE: usize = 10;
+
+    /// Returns `(panel_rect, visible_rows, row_height)` clamped inside `[10.0, win_w - 10.0] x [10.0, win_h - 10.0]`.
+    pub fn panel_rect(&self, win_w: f32, win_h: f32) -> (D2D_RECT_F, usize, f32) {
+        let visible = self.items.len().min(Self::MAX_VISIBLE).max(1);
+        let ph = visible as f32 * Self::ROW_HEIGHT + Self::PAD_Y * 2.0;
+        let max_chars = self
+            .items
+            .iter()
+            .map(|it| it.label.chars().count())
+            .max()
+            .unwrap_or(10);
+        let min_w = (self.anchor.right - self.anchor.left).max(150.0);
+        let pw = (max_chars as f32 * 6.8 + 44.0).max(min_w).min(win_w - 20.0);
+
+        let mut x = self.anchor.left;
+        if x + pw > win_w - 10.0 {
+            x = (win_w - 10.0 - pw).max(10.0);
+        }
+        if x < 10.0 {
+            x = 10.0;
+        }
+
+        let below_y = self.anchor.bottom + 4.0;
+        let y = if below_y + ph <= win_h - 10.0 {
+            below_y
+        } else if self.anchor.top - 4.0 - ph >= 10.0 {
+            self.anchor.top - 4.0 - ph
+        } else {
+            (win_h - 10.0 - ph).max(10.0)
+        };
+
+        (rectf(x, y, pw, ph), visible, Self::ROW_HEIGHT)
+    }
+
+    pub fn max_scroll(&self, win_w: f32, win_h: f32) -> usize {
+        let (_, visible, _) = self.panel_rect(win_w, win_h);
+        self.items.len().saturating_sub(visible)
+    }
+
+    pub fn contains_point(&self, x: f32, y: f32, win_w: f32, win_h: f32) -> bool {
+        let (r, _, _) = self.panel_rect(win_w, win_h);
+        contains(r, x, y)
+    }
+
+    pub fn hit_test_item(&self, x: f32, y: f32, win_w: f32, win_h: f32) -> Option<usize> {
+        let (r, visible, row_h) = self.panel_rect(win_w, win_h);
+        if !contains(r, x, y) {
+            return None;
+        }
+        let rel_y = y - (r.top + Self::PAD_Y);
+        if rel_y < 0.0 {
+            return None;
+        }
+        let row = (rel_y / row_h) as usize;
+        if row >= visible {
+            return None;
+        }
+        let idx = self.scroll + row;
+        if idx < self.items.len() {
+            Some(idx)
+        } else {
+            None
+        }
+    }
 }
 
 #[inline]
@@ -71,38 +205,66 @@ fn contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
 pub struct PopupLayout {
     pub w: f32,
     pub h: f32,
+    pub compact: bool,
     pub close_btn: D2D_RECT_F,
     pub map_rect: D2D_RECT_F,
     pub zoom_in: D2D_RECT_F,
     pub zoom_out: D2D_RECT_F,
     pub zoom_reset: D2D_RECT_F,
+    pub feed_btn: D2D_RECT_F,
+    pub legend_btn: D2D_RECT_F,
     pub settings_btn: D2D_RECT_F,
-    pub drawer_rect: D2D_RECT_F,
+    // Feed
+    pub feed_filter_oblast: D2D_RECT_F,
+    pub feed_filter_cat: D2D_RECT_F,
+    pub feed_mark_all: D2D_RECT_F,
+    pub feed_list_rect: D2D_RECT_F,
+    pub feed_visible_rows: usize,
+    // Settings
     pub region_combo: D2D_RECT_F,
-    pub source_combo: D2D_RECT_F,
     pub auto_geo: D2D_RECT_F,
     pub refresh: D2D_RECT_F,
+    pub lang_uk: D2D_RECT_F,
+    pub lang_en: D2D_RECT_F,
+    pub chk_compact: D2D_RECT_F,
+    pub quit_btn: D2D_RECT_F,
     pub theme_btns: [(PopupHit, &'static str, D2D_RECT_F); 4],
-    pub detected_rect: D2D_RECT_F,
     pub nudge_l: D2D_RECT_F,
     pub offset_lbl: D2D_RECT_F,
     pub nudge_r: D2D_RECT_F,
-    pub chk_sound: D2D_RECT_F,
+    pub source_combo: D2D_RECT_F,
+    pub mode_toggle: D2D_RECT_F,
+    pub fallback_combo: D2D_RECT_F,
+    pub poll_dec: D2D_RECT_F,
+    pub poll_lbl: D2D_RECT_F,
+    pub poll_inc: D2D_RECT_F,
+    pub token_lbl: D2D_RECT_F,
+    pub token_paste: D2D_RECT_F,
+    pub token_clear: D2D_RECT_F,
+    pub test_conn: D2D_RECT_F,
+    pub probe_strip: D2D_RECT_F,
+    pub chk_district_ov: D2D_RECT_F,
+    pub chk_shelters: D2D_RECT_F,
+    pub chk_info_feed: D2D_RECT_F,
     pub chk_collapse: D2D_RECT_F,
     pub chk_autostart: D2D_RECT_F,
-    pub lang_uk: D2D_RECT_F,
-    pub lang_en: D2D_RECT_F,
-    pub quit_btn: D2D_RECT_F,
+    pub chk_notify_alert: D2D_RECT_F,
+    pub chk_notify_status: D2D_RECT_F,
+    pub chk_notify_error: D2D_RECT_F,
+    pub chk_sound: D2D_RECT_F,
 }
 
 impl PopupLayout {
-    pub fn compute(drawer_open: bool, show_zoom_reset: bool) -> Self {
-        let w = POPUP_WIDTH as f32;
-        let h = if drawer_open { POPUP_HEIGHT_DRAWER as f32 } else { POPUP_HEIGHT_BASE as f32 };
-        let close_btn = rectf(w - 16.0 - 28.0, 25.0, 28.0, 28.0);
-        let map_y = 72.0;
-        let map_h = 398.0;
-        let map_rect = rectf(16.0, map_y, w - 32.0, map_h);
+    pub fn compute(compact_mode: bool, screen_log_w: i32, screen_log_h: i32, show_zoom_reset: bool) -> Self {
+        let compact = compact_mode || screen_log_w < 740 || screen_log_h < 580;
+        let w = if compact { POPUP_WIDTH_COMPACT as f32 } else { POPUP_WIDTH as f32 };
+        let h = if compact { POPUP_HEIGHT_COMPACT as f32 } else { POPUP_HEIGHT as f32 };
+        let pad = 16.0;
+        let close_btn = rectf(w - pad - 28.0, 22.0, 28.0, 28.0);
+        let map_y = 68.0;
+        let footer_h = 28.0;
+        let map_h = h - map_y - footer_h - 20.0;
+        let map_rect = rectf(pad, map_y, w - pad * 2.0, map_h);
 
         let zoom_in = rectf(map_rect.right - 10.0 - 26.0, map_rect.bottom - 10.0 - 26.0, 26.0, 26.0);
         let zoom_out = rectf(zoom_in.left - 4.0 - 26.0, zoom_in.top, 26.0, 26.0);
@@ -113,139 +275,239 @@ impl PopupLayout {
         };
 
         let legend_y = map_rect.bottom + 10.0;
-        let settings_btn = rectf(w - 16.0 - 28.0, legend_y, 28.0, 28.0);
+        let settings_btn = rectf(w - pad - 28.0, legend_y, 28.0, 28.0);
+        let leg_w = if compact { 60.0 } else { 68.0 };
+        let legend_btn = rectf(settings_btn.left - 6.0 - leg_w, legend_y, leg_w, 28.0);
+        let feed_w = if compact { 78.0 } else { 88.0 };
+        let feed_btn = rectf(legend_btn.left - 6.0 - feed_w, legend_y, feed_w, 28.0);
 
-        let drawer_y = legend_y + 38.0;
-        let drawer_rect = rectf(16.0, drawer_y, w - 32.0, 118.0);
-        let dx = drawer_rect.left + 12.0;
-        let dw = drawer_rect.right - drawer_rect.left - 24.0;
+        // Feed panel inside map_rect
+        let fy = map_rect.top + 10.0;
+        let fw = map_rect.right - map_rect.left - 24.0;
+        let f_dd_w = ((fw - 134.0 - 16.0) * 0.5).max(110.0);
+        let feed_filter_oblast = rectf(map_rect.left + 12.0, fy, f_dd_w, 28.0);
+        let feed_filter_cat = rectf(feed_filter_oblast.right + 8.0, fy, f_dd_w, 28.0);
+        let feed_mark_all = rectf(map_rect.right - 12.0 - 126.0, fy, 126.0, 28.0);
+        let feed_list_top = fy + 36.0;
+        let feed_list_h = (map_rect.bottom - feed_list_top - 10.0).max(60.0);
+        let feed_list_rect = rectf(map_rect.left + 10.0, feed_list_top, map_rect.right - map_rect.left - 20.0, feed_list_h);
+        let feed_visible_rows = ((feed_list_h + FEED_ROW_GAP) / (FEED_ROW_HEIGHT + FEED_ROW_GAP)).floor().max(1.0) as usize;
 
-        // Row 0: Region dropdown + Ubilling source dropdown + Auto-geo + Refresh
-        let r0y = drawer_y + 10.0;
-        let refresh = rectf(dx + dw - 30.0, r0y, 30.0, 30.0);
-        let auto_geo = rectf(refresh.left - 8.0 - 92.0, r0y, 92.0, 30.0);
-        let source_combo = rectf(auto_geo.left - 8.0 - 140.0, r0y, 140.0, 30.0);
-        let region_combo = rectf(dx, r0y, source_combo.left - 8.0 - dx, 30.0);
+        // Settings panel inside map_rect (clean rows, adapts to standard & compact)
+        let sx = map_rect.left + 12.0;
+        let sw = map_rect.right - map_rect.left - 24.0;
+        let row_step = if compact { 32.0 } else { 36.0 };
+        let bh = if compact { 24.0 } else { 26.0 };
 
-        // Row 1: Вікно + 4 segmented buttons + detected + Зсув
-        let r1y = r0y + 40.0;
-        let mut bx = dx + 42.0;
-        let t_auto = rectf(bx, r1y, 46.0, 24.0);
-        bx += 50.0;
-        let t_trans = rectf(bx, r1y, 64.0, 24.0);
-        bx += 68.0;
-        let t_dark = rectf(bx, r1y, 56.0, 24.0);
-        bx += 60.0;
-        let t_light = rectf(bx, r1y, 56.0, 24.0);
-        bx += 62.0;
-        let detected_rect = rectf(bx, r1y, 165.0, 24.0);
+        // Row 0: Region + Auto-geo + Refresh + UA/EN + Compact + Quit
+        let r0y = map_rect.top + if compact { 8.0 } else { 12.0 };
+        let quit_w = if compact { 50.0 } else { 58.0 };
+        let quit_btn = rectf(sx + sw - quit_w, r0y, quit_w, bh);
+        let cmp_w = if compact { 46.0 } else { 54.0 };
+        let chk_compact = rectf(quit_btn.left - 6.0 - cmp_w, r0y, cmp_w, bh);
+        let lang_en = rectf(chk_compact.left - 6.0 - 26.0, r0y, 26.0, bh);
+        let lang_uk = rectf(lang_en.left - 3.0 - 26.0, r0y, 26.0, bh);
+        let refresh = rectf(lang_uk.left - 6.0 - bh, r0y, bh, bh);
+        let geo_w = if compact { 66.0 } else { 82.0 };
+        let auto_geo = rectf(refresh.left - 6.0 - geo_w, r0y, geo_w, bh);
+        let region_combo = rectf(sx, r0y, (auto_geo.left - 6.0 - sx).max(96.0), bh);
 
-        let nudge_r = rectf(dx + dw - 24.0, r1y, 24.0, 24.0);
-        let offset_lbl = rectf(nudge_r.left - 42.0, r1y, 42.0, 24.0);
-        let nudge_l = rectf(offset_lbl.left - 24.0, r1y, 24.0, 24.0);
+        // Row 1: Window style segmented + taskbar offset
+        let r1y = r0y + row_step;
+        let lbl_w = if compact { 34.0 } else { 42.0 };
+        let mut bx = sx + lbl_w;
+        let tb_w = if compact { 50.0 } else { 58.0 };
+        let t_auto = rectf(bx, r1y, if compact { 42.0 } else { 48.0 }, bh);
+        bx += t_auto.right - t_auto.left + 4.0;
+        let t_trans = rectf(bx, r1y, if compact { 56.0 } else { 64.0 }, bh);
+        bx += t_trans.right - t_trans.left + 4.0;
+        let t_dark = rectf(bx, r1y, tb_w, bh);
+        bx += tb_w + 4.0;
+        let t_light = rectf(bx, r1y, tb_w, bh);
 
-        // Row 2: Checkboxes + Language (UA/EN) + Quit
-        let r2y = r1y + 34.0;
-        let chk_sound = rectf(dx, r2y, 112.0, 24.0);
-        let chk_collapse = rectf(dx + 118.0, r2y, 134.0, 24.0);
-        let chk_autostart = rectf(dx + 258.0, r2y, 168.0, 24.0);
-        let quit_btn = rectf(dx + dw - 62.0, r2y - 1.0, 62.0, 26.0);
-        let lang_en = rectf(quit_btn.left - 8.0 - 28.0, r2y, 28.0, 24.0);
-        let lang_uk = rectf(lang_en.left - 4.0 - 28.0, r2y, 28.0, 24.0);
+        let nudge_r = rectf(sx + sw - 22.0, r1y, 22.0, bh);
+        let offset_lbl = rectf(nudge_r.left - 42.0, r1y, 42.0, bh);
+        let nudge_l = rectf(offset_lbl.left - 22.0, r1y, 22.0, bh);
+
+        // Row 2: Primary API + Mode + Fallback + Poll interval
+        let r2y = r1y + row_step;
+        let poll_inc = rectf(sx + sw - 22.0, r2y, 22.0, bh);
+        let poll_lbl = rectf(poll_inc.left - 36.0, r2y, 36.0, bh);
+        let poll_dec = rectf(poll_lbl.left - 22.0, r2y, 22.0, bh);
+        let fb_w = if compact { 84.0 } else { 104.0 };
+        let fallback_combo = rectf(poll_dec.left - 8.0 - fb_w, r2y, fb_w, bh);
+        let mode_w = if compact { 78.0 } else { 96.0 };
+        let mode_toggle = rectf(fallback_combo.left - 6.0 - mode_w, r2y, mode_w, bh);
+        let source_combo = rectf(sx, r2y, (mode_toggle.left - 6.0 - sx).max(96.0), bh);
+
+        // Row 3: Alerts.in.ua Token + Connection test
+        let r3y = r2y + row_step;
+        let test_w = if compact { 96.0 } else { 114.0 };
+        let test_conn = rectf(sx + sw - test_w, r3y, test_w, bh);
+        let clr_w = if compact { 60.0 } else { 70.0 };
+        let token_clear = rectf(test_conn.left - 6.0 - clr_w, r3y, clr_w, bh);
+        let pst_w = if compact { 72.0 } else { 84.0 };
+        let token_paste = rectf(token_clear.left - 6.0 - pst_w, r3y, pst_w, bh);
+        let token_lbl = rectf(sx, r3y, (token_paste.left - 8.0 - sx).max(90.0), bh);
+
+        // Row 4: Provider health strip
+        let r4y = r3y + row_step - 2.0;
+        let probe_h = if compact { 26.0 } else { 32.0 };
+        let probe_strip = rectf(sx, r4y, sw, probe_h);
+
+        // Row 5+: 2-column checkboxes for Layers & Notifications
+        let chk_top = r4y + probe_h + if compact { 6.0 } else { 12.0 };
+        let chk_row_h = if compact { 21.0 } else { 26.0 };
+        let col_w = (sw - 16.0) * 0.5;
+        let c1x = sx;
+        let c2x = sx + col_w + 16.0;
+
+        let chk_district_ov = rectf(c1x, chk_top, col_w, chk_row_h);
+        let chk_shelters = rectf(c1x, chk_top + chk_row_h, col_w, chk_row_h);
+        let chk_info_feed = rectf(c1x, chk_top + chk_row_h * 2.0, col_w, chk_row_h);
+        let chk_collapse = rectf(c1x, chk_top + chk_row_h * 3.0, col_w, chk_row_h);
+        let chk_autostart = rectf(c1x, chk_top + chk_row_h * 4.0, col_w, chk_row_h);
+
+        let chk_notify_alert = rectf(c2x, chk_top, col_w, chk_row_h);
+        let chk_notify_status = rectf(c2x, chk_top + chk_row_h, col_w, chk_row_h);
+        let chk_notify_error = rectf(c2x, chk_top + chk_row_h * 2.0, col_w, chk_row_h);
+        let chk_sound = rectf(c2x, chk_top + chk_row_h * 3.0, col_w, chk_row_h);
 
         Self {
             w,
             h,
+            compact,
             close_btn,
             map_rect,
             zoom_in,
             zoom_out,
             zoom_reset,
+            feed_btn,
+            legend_btn,
             settings_btn,
-            drawer_rect,
+            feed_filter_oblast,
+            feed_filter_cat,
+            feed_mark_all,
+            feed_list_rect,
+            feed_visible_rows,
             region_combo,
-            source_combo,
             auto_geo,
             refresh,
+            lang_uk,
+            lang_en,
+            chk_compact,
+            quit_btn,
             theme_btns: [
                 (PopupHit::ThemeAuto, "Авто", t_auto),
                 (PopupHit::ThemeTransparent, "Прозоре", t_trans),
                 (PopupHit::ThemeDark, "Темне", t_dark),
                 (PopupHit::ThemeLight, "Світле", t_light),
             ],
-            detected_rect,
             nudge_l,
             offset_lbl,
             nudge_r,
-            chk_sound,
+            source_combo,
+            mode_toggle,
+            fallback_combo,
+            poll_dec,
+            poll_lbl,
+            poll_inc,
+            token_lbl,
+            token_paste,
+            token_clear,
+            test_conn,
+            probe_strip,
+            chk_district_ov,
+            chk_shelters,
+            chk_info_feed,
             chk_collapse,
             chk_autostart,
-            lang_uk,
-            lang_en,
-            quit_btn,
+            chk_notify_alert,
+            chk_notify_status,
+            chk_notify_error,
+            chk_sound,
         }
     }
 
-    pub fn hit_test(&self, x: f32, y: f32, drawer_open: bool, show_zoom_reset: bool) -> PopupHit {
+    pub fn hit_test(&self, x: f32, y: f32, tab: PopupTab, show_zoom_reset: bool) -> PopupHit {
         if contains(self.close_btn, x, y) {
             return PopupHit::Close;
         }
-        if contains(self.zoom_in, x, y) {
-            return PopupHit::ZoomIn;
+        if contains(self.feed_btn, x, y) {
+            return PopupHit::FeedToggle;
         }
-        if contains(self.zoom_out, x, y) {
-            return PopupHit::ZoomOut;
-        }
-        if show_zoom_reset && contains(self.zoom_reset, x, y) {
-            return PopupHit::ZoomReset;
-        }
-        if contains(self.map_rect, x, y) {
-            return PopupHit::Map;
+        if contains(self.legend_btn, x, y) {
+            return PopupHit::LegendToggle;
         }
         if contains(self.settings_btn, x, y) {
             return PopupHit::SettingsToggle;
         }
-        if drawer_open {
-            if contains(self.region_combo, x, y) {
-                return PopupHit::RegionCombo;
-            }
-            if contains(self.source_combo, x, y) {
-                return PopupHit::SourceCombo;
-            }
-            if contains(self.auto_geo, x, y) {
-                return PopupHit::AutoGeo;
-            }
-            if contains(self.refresh, x, y) {
-                return PopupHit::Refresh;
-            }
-            for (hit, _, r) in self.theme_btns {
-                if contains(r, x, y) {
-                    return hit;
+        match tab {
+            PopupTab::Map => {
+                if contains(self.zoom_in, x, y) {
+                    return PopupHit::ZoomIn;
+                }
+                if contains(self.zoom_out, x, y) {
+                    return PopupHit::ZoomOut;
+                }
+                if show_zoom_reset && contains(self.zoom_reset, x, y) {
+                    return PopupHit::ZoomReset;
+                }
+                if contains(self.map_rect, x, y) {
+                    return PopupHit::Map;
                 }
             }
-            if contains(self.nudge_l, x, y) {
-                return PopupHit::NudgeLeft;
+            PopupTab::Feed => {
+                if contains(self.feed_filter_oblast, x, y) {
+                    return PopupHit::FeedFilterOblast;
+                }
+                if contains(self.feed_filter_cat, x, y) {
+                    return PopupHit::FeedFilterCategory;
+                }
+                if contains(self.feed_mark_all, x, y) {
+                    return PopupHit::FeedMarkAllRead;
+                }
+                if contains(self.feed_list_rect, x, y) {
+                    let rel_y = y - self.feed_list_rect.top;
+                    let stride = FEED_ROW_HEIGHT + FEED_ROW_GAP;
+                    let idx = (rel_y / stride) as usize;
+                    let offset_in_row = rel_y - idx as f32 * stride;
+                    if idx < self.feed_visible_rows && offset_in_row <= FEED_ROW_HEIGHT {
+                        return PopupHit::FeedItem(idx);
+                    }
+                }
             }
-            if contains(self.nudge_r, x, y) {
-                return PopupHit::NudgeRight;
-            }
-            if contains(self.chk_sound, x, y) {
-                return PopupHit::ChkSound;
-            }
-            if contains(self.chk_collapse, x, y) {
-                return PopupHit::ChkCollapse;
-            }
-            if contains(self.chk_autostart, x, y) {
-                return PopupHit::ChkAutostart;
-            }
-            if contains(self.lang_uk, x, y) {
-                return PopupHit::LangUk;
-            }
-            if contains(self.lang_en, x, y) {
-                return PopupHit::LangEn;
-            }
-            if contains(self.quit_btn, x, y) {
-                return PopupHit::Quit;
+            PopupTab::Legend => {}
+            PopupTab::Settings => {
+                if contains(self.region_combo, x, y) { return PopupHit::RegionCombo; }
+                if contains(self.auto_geo, x, y) { return PopupHit::AutoGeo; }
+                if contains(self.refresh, x, y) { return PopupHit::Refresh; }
+                if contains(self.lang_uk, x, y) { return PopupHit::LangUk; }
+                if contains(self.lang_en, x, y) { return PopupHit::LangEn; }
+                if contains(self.chk_compact, x, y) { return PopupHit::ChkCompact; }
+                if contains(self.quit_btn, x, y) { return PopupHit::Quit; }
+                for (hit, _, r) in self.theme_btns {
+                    if contains(r, x, y) { return hit; }
+                }
+                if contains(self.nudge_l, x, y) { return PopupHit::NudgeLeft; }
+                if contains(self.nudge_r, x, y) { return PopupHit::NudgeRight; }
+                if contains(self.source_combo, x, y) { return PopupHit::SourceCombo; }
+                if contains(self.mode_toggle, x, y) { return PopupHit::ModeToggle; }
+                if contains(self.fallback_combo, x, y) { return PopupHit::FallbackCombo; }
+                if contains(self.poll_dec, x, y) { return PopupHit::PollDec; }
+                if contains(self.poll_inc, x, y) { return PopupHit::PollInc; }
+                if contains(self.token_paste, x, y) { return PopupHit::TokenPaste; }
+                if contains(self.token_clear, x, y) { return PopupHit::TokenClear; }
+                if contains(self.test_conn, x, y) { return PopupHit::TestConnection; }
+                if contains(self.chk_district_ov, x, y) { return PopupHit::ChkDistrictOverview; }
+                if contains(self.chk_shelters, x, y) { return PopupHit::ChkShelters; }
+                if contains(self.chk_info_feed, x, y) { return PopupHit::ChkInfoFeed; }
+                if contains(self.chk_collapse, x, y) { return PopupHit::ChkCollapse; }
+                if contains(self.chk_autostart, x, y) { return PopupHit::ChkAutostart; }
+                if contains(self.chk_notify_alert, x, y) { return PopupHit::ChkNotifyAlert; }
+                if contains(self.chk_notify_status, x, y) { return PopupHit::ChkNotifyStatus; }
+                if contains(self.chk_notify_error, x, y) { return PopupHit::ChkNotifyError; }
+                if contains(self.chk_sound, x, y) { return PopupHit::ChkSound; }
             }
         }
         PopupHit::None
@@ -254,7 +516,11 @@ impl PopupLayout {
 
 pub struct PopupState {
     pub visible: bool,
-    pub drawer_open: bool,
+    pub active_tab: PopupTab,
+    pub dropdown: Option<PopupDropdown>,
+    pub feed_filter: EventFilter,
+    pub feed_scroll: usize,
+    pub visible_feed_ids: Vec<String>,
     pub zoom: f64,
     pub pan_x: f64,
     pub pan_y: f64,
@@ -271,6 +537,8 @@ pub struct PopupState {
     pub active_lod: AdminLevel,
     geodata_dir: Option<PathBuf>,
     geodata_searched: bool,
+    pub shelters: Vec<ShelterPoint>,
+    shelters_loaded: bool,
     pub surface: LayeredSurface,
     wash_key: Option<(AlertLevel, u32, u32, bool)>,
     wash_bgra: Option<Vec<u8>>,
@@ -281,7 +549,11 @@ impl PopupState {
     pub fn new() -> Self {
         Self {
             visible: false,
-            drawer_open: false,
+            active_tab: PopupTab::Map,
+            dropdown: None,
+            feed_filter: EventFilter::default(),
+            feed_scroll: 0,
+            visible_feed_ids: Vec::new(),
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
@@ -298,11 +570,19 @@ impl PopupState {
             active_lod: AdminLevel::Oblast,
             geodata_dir: None,
             geodata_searched: false,
+            shelters: Vec::new(),
+            shelters_loaded: false,
             surface: LayeredSurface::new(),
             wash_key: None,
             wash_bgra: None,
             wash_grid: (0, 0),
         }
+    }
+
+    pub fn toggle_tab(&mut self, tab: PopupTab) {
+        self.active_tab = if self.active_tab == tab { PopupTab::Map } else { tab };
+        self.dropdown = None;
+        self.hover_hit = PopupHit::None;
     }
 
     pub fn ensure_map_levels_loaded(&mut self) {
@@ -314,7 +594,8 @@ impl PopupState {
         if !self.map_data.is_level_loaded(AdminLevel::Oblast) {
             self.map_data = MultiLevelMapData::from_embedded_oblasts();
         }
-        if self.zoom >= 1.5 && !self.map_data.is_level_loaded(AdminLevel::District) {
+        // Load districts immediately so sub-oblast overview alerts render at zoom = 1.0 (Photo 1)
+        if !self.map_data.is_level_loaded(AdminLevel::District) {
             if let Some(ref dir) = self.geodata_dir {
                 let p = dir.join("districts.geojson");
                 if p.is_file() {
@@ -330,12 +611,17 @@ impl PopupState {
                 }
             }
         }
+        if !self.shelters_loaded {
+            self.shelters = load_local_shelters(&get_shelters_path());
+            self.shelters_loaded = true;
+        }
     }
 
     pub fn release_heavy_buffers(&mut self) {
         self.surface.release();
         self.wash_key = None;
         self.wash_bgra = None;
+        self.dropdown = None;
         self.hover_hit = PopupHit::None;
         self.hover_region = None;
         self.hover_neighbor = None;
@@ -348,8 +634,8 @@ impl PopupState {
         (self.zoom - 1.0).abs() > 0.02 || self.pan_x.abs() > 2.0 || self.pan_y.abs() > 2.0
     }
 
-    pub fn clamp_pan(&mut self) {
-        let lay = PopupLayout::compute(self.drawer_open, self.show_zoom_reset());
+    pub fn clamp_pan(&mut self, compact_mode: bool, screen_log_w: i32, screen_log_h: i32) {
+        let lay = PopupLayout::compute(compact_mode, screen_log_w, screen_log_h, self.show_zoom_reset());
         let mw = (lay.map_rect.right - lay.map_rect.left) as f64;
         let mh = (lay.map_rect.bottom - lay.map_rect.top) as f64;
         let lx = mw * (0.30 + 0.52 * (self.zoom - MIN_MAP_ZOOM).max(0.0));
@@ -358,12 +644,12 @@ impl PopupState {
         self.pan_y = self.pan_y.clamp(-ly, ly);
     }
 
-    pub fn set_zoom(&mut self, new_zoom: f64, anchor: Option<(f32, f32)>) {
+    pub fn set_zoom(&mut self, new_zoom: f64, anchor: Option<(f32, f32)>, compact_mode: bool, screen_log_w: i32, screen_log_h: i32) {
         let clamped = new_zoom.clamp(MIN_MAP_ZOOM, MAX_MAP_ZOOM);
         if (clamped - self.zoom).abs() < 1e-4 {
             return;
         }
-        let lay = PopupLayout::compute(self.drawer_open, self.show_zoom_reset());
+        let lay = PopupLayout::compute(compact_mode, screen_log_w, screen_log_h, self.show_zoom_reset());
         let cx = (lay.map_rect.left + lay.map_rect.right) as f64 / 2.0;
         let cy = (lay.map_rect.top + lay.map_rect.bottom) as f64 / 2.0;
         let (ax, ay) = anchor.map(|(x, y)| (x as f64, y as f64)).unwrap_or((cx, cy));
@@ -371,7 +657,7 @@ impl PopupState {
         self.pan_x = (ax - cx) - (ax - cx - self.pan_x) * ratio;
         self.pan_y = (ay - cy) - (ay - cy - self.pan_y) * ratio;
         self.zoom = clamped;
-        self.clamp_pan();
+        self.clamp_pan(compact_mode, screen_log_w, screen_log_h);
     }
 
     pub fn reset_view(&mut self) {
@@ -380,9 +666,35 @@ impl PopupState {
         self.pan_y = 0.0;
     }
 
-    pub fn update_hover_map(&mut self, x: f32, y: f32) -> bool {
+    pub fn effective_hit_level(
+        &self,
+        district_overview: bool,
+        has_district_statuses: bool,
+    ) -> AdminLevel {
+        let lod = self.map_data.active_level_for_zoom(self.zoom, LodThresholds::default(), LodMode::Auto);
+        if district_overview
+            && has_district_statuses
+            && lod == AdminLevel::Oblast
+            && !self.map_data.districts.is_empty()
+        {
+            AdminLevel::District
+        } else {
+            lod
+        }
+    }
+
+    pub fn update_hover_map(
+        &mut self,
+        x: f32,
+        y: f32,
+        compact_mode: bool,
+        screen_log_w: i32,
+        screen_log_h: i32,
+        district_overview: bool,
+        has_district_statuses: bool,
+    ) -> bool {
         self.ensure_map_levels_loaded();
-        let lay = PopupLayout::compute(self.drawer_open, self.show_zoom_reset());
+        let lay = PopupLayout::compute(compact_mode, screen_log_w, screen_log_h, self.show_zoom_reset());
         let mrect = lay.map_rect;
         let inner = rectf(
             mrect.left + 1.0,
@@ -391,8 +703,8 @@ impl PopupState {
             (mrect.bottom - mrect.top) - 2.0,
         );
         let proj = MapProjection::from_bounds(self.map_data.bounds, inner, 2.0, true, self.zoom, self.pan_x, self.pan_y);
-        let active_level = self.map_data.active_level_for_zoom(self.zoom, LodThresholds::default(), LodMode::Auto);
-        let hit = hit_test_multilevel(&self.map_data, x, y, &proj, active_level);
+        let hit_level = self.effective_hit_level(district_overview, has_district_statuses);
+        let hit = hit_test_multilevel(&self.map_data, x, y, &proj, hit_level);
 
         let (new_id, new_level, new_r) = match hit {
             Some(ref h) => {
@@ -455,6 +767,7 @@ impl PopupState {
         d2d: &D2dContext,
         hwnd: HWND,
         pop_log: LogRect,
+        screen_log: LogRect,
         dpr: f32,
         mon_origin_phys: (i32, i32),
         status: &RegionStatus,
@@ -469,8 +782,11 @@ impl PopupState {
         cfg: &WidgetConfig,
         appearance: &TaskbarAppearance,
         geo_note: &str,
+        feed: &EventFeed,
+        probe_results: &[ProviderProbeStatus],
+        probe_busy: bool,
     ) {
-        let lay = PopupLayout::compute(self.drawer_open, self.show_zoom_reset());
+        let lay = PopupLayout::compute(cfg.compact_mode, screen_log.w, screen_log.h, self.show_zoom_reset());
         let px = mon_origin_phys.0 + (pop_log.x as f32 * dpr).round() as i32;
         let py = mon_origin_phys.1 + (pop_log.y as f32 * dpr).round() as i32;
         let pw = (lay.w * dpr).round() as i32;
@@ -515,11 +831,7 @@ impl PopupState {
                         .CreateBitmapBrush(&bmp, Some(&bmp_props), Some(&brush_props))
                     {
                         d2d.dc_rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: outer,
-                                radiusX: 12.0,
-                                radiusY: 12.0,
-                            },
+                            &D2D1_ROUNDED_RECT { rect: outer, radiusX: 12.0, radiusY: 12.0 },
                             &wash_brush,
                         );
                     }
@@ -528,7 +840,6 @@ impl PopupState {
         }
         d2d.stroke_rr(outer, 12.0, surf.outer_border, 1.0);
 
-        // Header directly on main window (no card box, no left line)
         let en = cfg.is_en();
         let info = region_by_id(status.region_id);
         let reg_name = info.map(|i| i.display_name(en)).unwrap_or(status.region_id);
@@ -548,20 +859,12 @@ impl PopupState {
             }
             AlertLevel::Warning => (
                 if en { "Yellow Alert Level" } else { "Жовтий рівень загрози" },
-                if en {
-                    format!("{reg_name}  ·  heightened threat level")
-                } else {
-                    format!("{reg_name}  ·  підвищений рівень загрози")
-                },
+                if en { format!("{reg_name}  ·  heightened threat level") } else { format!("{reg_name}  ·  підвищений рівень загрози") },
                 if light { Rgba::hex(0x8a5a00, 1.0) } else { Rgba::hex(0xf2c14e, 1.0) },
             ),
             AlertLevel::Uncertain => (
                 if en { "Source Conflict" } else { "Конфлікт джерел" },
-                if en {
-                    format!("{reg_name}  ·  sources report conflicting statuses")
-                } else {
-                    format!("{reg_name}  ·  джерела дають різні статуси")
-                },
+                if en { format!("{reg_name}  ·  sources report conflicting statuses") } else { format!("{reg_name}  ·  джерела дають різні статуси") },
                 if light { Rgba::hex(0xbe185d, 1.0) } else { Rgba::hex(0xf472b6, 1.0) },
             ),
             AlertLevel::Nearby => {
@@ -576,11 +879,7 @@ impl PopupState {
                     joined.push_str(&format!(" +{}", status.nearby_regions.len() - 4));
                 }
                 let prefix = if en {
-                    if status.nearby_regions.len() == 1 {
-                        "alert in neighboring region"
-                    } else {
-                        "alert in neighboring regions"
-                    }
+                    if status.nearby_regions.len() == 1 { "alert in neighboring region" } else { "alert in neighboring regions" }
                 } else if status.nearby_regions.len() == 1 {
                     "тривога в сусідній області"
                 } else {
@@ -594,20 +893,12 @@ impl PopupState {
             }
             AlertLevel::Clear => (
                 if en { "All Clear" } else { "Тривоги немає" },
-                if en {
-                    format!("{reg_name}  ·  calm in your region and nearby")
-                } else {
-                    format!("{reg_name}  ·  у вас і поруч спокійно")
-                },
+                if en { format!("{reg_name}  ·  calm in your region and nearby") } else { format!("{reg_name}  ·  у вас і поруч спокійно") },
                 if light { Rgba::hex(0x137333, 1.0) } else { Rgba::hex(0x56c288, 1.0) },
             ),
             AlertLevel::NoData => (
                 if en { "No Data" } else { "Немає даних" },
-                if en {
-                    format!("{reg_name}  ·  no data from provider")
-                } else {
-                    format!("{reg_name}  ·  дані від провайдера відсутні")
-                },
+                if en { format!("{reg_name}  ·  no data from provider") } else { format!("{reg_name}  ·  дані від провайдера відсутні") },
                 Rgba::hex(0x6b7280, 1.0),
             ),
             AlertLevel::Error => (
@@ -623,63 +914,66 @@ impl PopupState {
         let ico_col = if light { Rgba::hex(0x4b5563, 1.0) } else { Rgba::hex(0xd4d4d8, 1.0) };
         let green_col = if light { Rgba::hex(0x137333, 1.0) } else { Rgba::hex(0x56c288, 1.0) };
 
-        let tf_title = d2d.make_text_format("Segoe UI", 18.0, DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let tf_sub = d2d.make_text_format("Segoe UI", 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let tf_cnt = d2d.make_text_format("Cascadia Mono", 12.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let tf_upd = d2d.make_text_format("Cascadia Mono", 10.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let tf_src = d2d.make_text_format("Cascadia Mono", 9.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let hdr_right = lay.close_btn.left - 12.0;
+        let hdr_meta_w = 172.0;
+        let hdr_meta_x = hdr_right - hdr_meta_w;
+        let hdr_left_w = (hdr_meta_x - 28.0).max(160.0);
 
-        d2d.draw_text(title, &tf_title, rectf(20.0, 16.0, 444.0, 24.0), title_col);
-        d2d.draw_text(&subtitle, &tf_sub, rectf(20.0, 41.0, 444.0, 18.0), sub_col);
+        let tf_title = d2d.make_text_format("Segoe UI", if lay.compact { 16.0 } else { 18.0 }, DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_sub = d2d.make_text_format("Segoe UI", if lay.compact { 11.0 } else { 12.0 }, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_cnt = d2d.make_text_format("Cascadia Mono", 11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_upd = d2d.make_text_format("Cascadia Mono", 9.8, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_src = d2d.make_text_format("Cascadia Mono", 9.2, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        let max_sub_chars = (hdr_left_w / if lay.compact { 6.0 } else { 6.6 }).floor().max(24.0) as usize;
+        let sub_display = if subtitle.chars().count() > max_sub_chars {
+            format!("{}…", subtitle.chars().take(max_sub_chars.saturating_sub(1)).collect::<String>())
+        } else {
+            subtitle.clone()
+        };
+
+        d2d.draw_text(title, &tf_title, rectf(20.0, 14.0, hdr_left_w, 24.0), title_col);
+        d2d.draw_text(&sub_display, &tf_sub, rectf(20.0, 39.0, hdr_left_w, 18.0), sub_col);
         if status.level != AlertLevel::Error {
-            let cnt_txt = if en {
-                format!("{} / 27 reg.", status.total_active)
-            } else {
-                format!("{} / 27 обл.", status.total_active)
-            };
-            d2d.draw_text(&cnt_txt, &tf_cnt, rectf(468.0, 15.0, 166.0, 16.0), accent);
+            let cnt_txt = if en { format!("{} / 27 reg.", status.total_active) } else { format!("{} / 27 обл.", status.total_active) };
+            d2d.draw_text(&cnt_txt, &tf_cnt, rectf(hdr_meta_x, 14.0, hdr_meta_w, 16.0), accent);
         }
         if let Some(dt) = fetched_at {
-            let upd_txt = if en {
-                format!("updated {}", dt.format_hhmm())
-            } else {
-                format!("оновлено {}", dt.format_hhmm())
-            };
-            d2d.draw_text(&upd_txt, &tf_upd, rectf(468.0, 32.0, 166.0, 14.0), upd_col);
+            let upd_txt = if en { format!("updated {}", dt.format_hhmm()) } else { format!("оновлено {}", dt.format_hhmm()) };
+            d2d.draw_text(&upd_txt, &tf_upd, rectf(hdr_meta_x, 30.0, hdr_meta_w, 14.0), upd_col);
         } else if let Some(dt) = last_success_at {
-            let upd_txt = if en {
-                format!("last ok {}", dt.format_hhmm())
-            } else {
-                format!("ост. успіх {}", dt.format_hhmm())
-            };
-            d2d.draw_text(&upd_txt, &tf_upd, rectf(468.0, 32.0, 166.0, 14.0), upd_col);
+            let upd_txt = if en { format!("last ok {}", dt.format_hhmm()) } else { format!("ост. успіх {}", dt.format_hhmm()) };
+            d2d.draw_text(&upd_txt, &tf_upd, rectf(hdr_meta_x, 30.0, hdr_meta_w, 14.0), upd_col);
         }
         let chosen_src = UbillingSource::from_key_or_default(&cfg.ubilling_source);
-        let base_src_lbl = if !active_source_label.is_empty() {
-            active_source_label.to_string()
-        } else if cfg.provider == "neptun" {
-            "NEPTUN · neptun.in.ua".to_string()
-        } else if cfg.provider == "alerts_in_ua" {
-            "Alerts.in.ua · v2".to_string()
-        } else {
-            chosen_src.display_label().to_string()
-        };
-        let src_hdr_lbl = if used_fallback {
-            if en {
-                format!("{base_src_lbl} · fallback")
+        let raw_src_lbl = if !active_source_label.is_empty() {
+            if active_source_label.contains("Klymenko") || active_source_label.contains("Vadym") {
+                format!("Ubilling ({})", chosen_src.key())
             } else {
-                format!("{base_src_lbl} · резерв")
+                active_source_label.to_string()
             }
+        } else if cfg.provider == "neptun" {
+            "NEPTUN".to_string()
+        } else if cfg.provider == "alerts_in_ua" {
+            "Alerts.in.ua v2".to_string()
         } else {
-            base_src_lbl
+            format!("Ubilling ({})", chosen_src.key())
         };
-        d2d.draw_text(&src_hdr_lbl, &tf_src, rectf(468.0, 47.0, 166.0, 13.0), upd_col);
+        let mut src_hdr_lbl = if used_fallback {
+            if en { format!("{raw_src_lbl} · fb") } else { format!("{raw_src_lbl} · рез.") }
+        } else {
+            raw_src_lbl
+        };
+        if src_hdr_lbl.chars().count() > 26 {
+            src_hdr_lbl = format!("{}…", src_hdr_lbl.chars().take(25).collect::<String>());
+        }
+        d2d.draw_text(&src_hdr_lbl, &tf_src, rectf(hdr_meta_x, 45.0, hdr_meta_w, 13.0), upd_col);
         if self.hover_hit == PopupHit::Close {
             d2d.fill_rr(lay.close_btn, 6.0, if light { Rgba::u8(0, 0, 0, 22) } else { Rgba::u8(255, 255, 255, 30) });
         }
         d2d.draw_close((lay.close_btn.left + lay.close_btn.right) / 2.0, (lay.close_btn.top + lay.close_btn.bottom) / 2.0, 13.0, ico_col, 1.5);
 
-        // Map container & multi-level vector map
+        // Main content container
         self.ensure_map_levels_loaded();
         let target_oid = self.map_data.oblast_id_for_widget_id(status.region_id).map(|s| s.to_string());
         if target_oid.is_some() && self.map_interaction.selected_oblast_id != target_oid {
@@ -690,8 +984,227 @@ impl PopupState {
         } else {
             build_status_map_from_oblast_alerts(&self.map_data, alerts, status.region_id)
         };
+        let has_district_statuses = self.map_data.districts.iter().any(|d| statuses.contains_key(&d.id));
 
         d2d.fill_rr(lay.map_rect, 8.0, surf.map_bg);
+        match self.active_tab {
+            PopupTab::Map => {
+                self.render_map_tab(
+                    d2d, &lay, &statuses, cfg, light, en, active_source_label, used_fallback, source_error_note, feed,
+                );
+            }
+            PopupTab::Feed => {
+                self.render_feed_tab(d2d, &lay, &surf, light, en, title_col, sub_col, upd_col, ico_col, feed);
+            }
+            PopupTab::Legend => {
+                self.render_legend_tab(d2d, &lay, &surf, light, en, title_col, sub_col, upd_col);
+            }
+            PopupTab::Settings => {
+                self.render_settings_tab(
+                    d2d, &lay, &surf, light, en, title_col, sub_col, upd_col, ico_col, green_col, reg_name, cfg, chosen_src, probe_results, probe_busy,
+                );
+            }
+        }
+        d2d.stroke_rr(lay.map_rect, 8.0, surf.map_border, 1.0);
+
+        // Unified footer bar
+        let leg_cy = (lay.settings_btn.top + lay.settings_btn.bottom) / 2.0;
+        if self.active_tab == PopupTab::Map {
+            let tf_leg = d2d.make_text_format("Segoe UI", if lay.compact { 10.0 } else { 10.8 }, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let leg_col = if light { Rgba::hex(0x4b5563, 1.0) } else { Rgba::hex(0xcbd5e1, 1.0) };
+            let mut lx = 18.0;
+            let max_lx = lay.feed_btn.left - 8.0;
+            let items: &[(u32, &str, f32)] = if en {
+                &[(0xd9443b, "Alert", 36.0), (0xf2c14e, "Yellow", 40.0), (0xb77cff, "Nearby", 44.0), (0x56c288, "Yours", 38.0), (0x52525b, "Clear", 34.0)]
+            } else {
+                &[(0xd9443b, "Тривога", 48.0), (0xf2c14e, "Жовтий", 44.0), (0xb77cff, "Поруч", 40.0), (0x56c288, "Ваш", 28.0), (0x52525b, "Тихо", 34.0)]
+            };
+            for &(dot_hex, txt, tw) in items {
+                if lx + 14.0 + tw > max_lx {
+                    break;
+                }
+                let db = d2d.brush(Rgba::hex(dot_hex, 1.0));
+                unsafe {
+                    d2d.dc_rt.FillEllipse(&D2D1_ELLIPSE { point: pt(lx + 4.0, leg_cy), radiusX: 3.8, radiusY: 3.8 }, &db);
+                }
+                d2d.draw_text(txt, &tf_leg, rectf(lx + 12.0, leg_cy - 10.0, tw, 20.0), leg_col);
+                lx += 12.0 + tw + 8.0;
+            }
+            if !lay.compact && !geo_note.is_empty() && max_lx - lx > 90.0 {
+                let tf_loc = d2d.make_text_format("Segoe UI", 10.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                d2d.draw_text(geo_note, &tf_loc, rectf(lx, leg_cy - 10.0, max_lx - lx, 20.0), green_col);
+            }
+        } else {
+            let tf_hint = d2d.make_text_format("Segoe UI", 10.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let hint = match (self.active_tab, en) {
+                (PopupTab::Feed, false) => "Клік по події — прочитано / не прочитано",
+                (PopupTab::Feed, true) => "Click an event to toggle read state",
+                (PopupTab::Legend, false) => "Офіційні статуси та підтверджені іконки загроз",
+                (PopupTab::Legend, true) => "Official statuses & confirmed threat icons",
+                (PopupTab::Settings, false) => "Секретні ключі захищено Windows DPAPI",
+                (PopupTab::Settings, true) => "Secrets protected with Windows DPAPI",
+                _ => "",
+            };
+            d2d.draw_text(hint, &tf_hint, rectf(18.0, leg_cy - 10.0, lay.feed_btn.left - 24.0, 20.0), upd_col);
+        }
+
+        // Unified tab buttons
+        let unread_n = if cfg.show_info_feed { feed.unread_count() } else { 0 };
+        let feed_lbl = if unread_n > 0 {
+            if en { format!("Feed ({unread_n})") } else { format!("Стрічка ({unread_n})") }
+        } else if en {
+            "Feed".to_string()
+        } else {
+            "Стрічка".to_string()
+        };
+        let draw_tab_btn = |r: D2D_RECT_F, txt: &str, active: bool, hovered: bool| {
+            let fill = if active {
+                if light { Rgba::u8(19, 115, 51, 36) } else { Rgba::u8(33, 54, 46, 224) }
+            } else if hovered {
+                surf.ctrl_hover
+            } else {
+                surf.ctrl_bg
+            };
+            let bd = if active { green_col } else { surf.ctrl_border };
+            d2d.fill_rr(r, 8.0, fill);
+            d2d.stroke_rr(r, 8.0, bd, 1.0);
+            let tf = d2d.make_text_format("Segoe UI", if lay.compact { 10.0 } else { 10.5 }, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            d2d.draw_text(txt, &tf, r, if active { if light { Rgba::hex(0x0f5223, 1.0) } else { Rgba::hex(0xeafaf1, 1.0) } } else { title_col });
+        };
+        draw_tab_btn(lay.feed_btn, &feed_lbl, self.active_tab == PopupTab::Feed, self.hover_hit == PopupHit::FeedToggle);
+        draw_tab_btn(lay.legend_btn, if en { "Legend" } else { "Легенда" }, self.active_tab == PopupTab::Legend, self.hover_hit == PopupHit::LegendToggle);
+
+        let st_checked = self.active_tab == PopupTab::Settings;
+        let st_fill = if st_checked {
+            if light { Rgba::u8(19, 115, 51, 36) } else { Rgba::u8(33, 54, 46, 224) }
+        } else if self.hover_hit == PopupHit::SettingsToggle {
+            surf.ctrl_hover
+        } else {
+            surf.ctrl_bg
+        };
+        d2d.fill_rr(lay.settings_btn, 8.0, st_fill);
+        d2d.stroke_rr(lay.settings_btn, 8.0, if st_checked { green_col } else { surf.ctrl_border }, 1.0);
+        d2d.draw_sliders(
+            (lay.settings_btn.left + lay.settings_btn.right) / 2.0,
+            (lay.settings_btn.top + lay.settings_btn.bottom) / 2.0,
+            13.0,
+            ico_col,
+            1.45,
+        );
+
+        // Hover tooltip over map (suppressed while dropdown menu is open)
+        if self.dropdown.is_none()
+            && self.active_tab == PopupTab::Map
+            && !self.drag_moved
+            && contains(lay.map_rect, self.hover_pos.0, self.hover_pos.1)
+            && self.hover_hit == PopupHit::Map
+        {
+            self.render_map_tooltip(d2d, &lay, status, alerts, provider_resp, changed_at, light, en, title_col, sub_col, has_district_statuses);
+        }
+
+        // Theme-matched custom Direct2D dropdown overlay (always drawn on top)
+        if let Some(ref dd) = self.dropdown {
+            self.render_dropdown(d2d, dd, &lay, &surf, light, title_col, green_col);
+        }
+
+        self.surface.end_draw_and_present(d2d, hwnd, px, py);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_dropdown(
+        &self,
+        d2d: &D2dContext,
+        dd: &PopupDropdown,
+        lay: &PopupLayout,
+        surf: &PopupSurface,
+        light: bool,
+        title_col: Rgba,
+        green_col: Rgba,
+    ) {
+        let (pr, visible, row_h) = dd.panel_rect(lay.w, lay.h);
+        // Subtle drop shadow
+        let shadow = rectf(pr.left + 2.0, pr.top + 4.0, pr.right - pr.left, pr.bottom - pr.top);
+        d2d.fill_rr(shadow, 9.0, Rgba::u8(0, 0, 0, if light { 48 } else { 115 }));
+
+        let panel_bg = if light {
+            Rgba::u8(248, 250, 252, 252)
+        } else {
+            Rgba::u8(24, 26, 32, 248)
+        };
+        let panel_bd = if light {
+            Rgba::u8(15, 23, 42, 42)
+        } else {
+            Rgba::u8(255, 255, 255, 44)
+        };
+        d2d.fill_rr(pr, 8.0, panel_bg);
+        d2d.stroke_rr(pr, 8.0, panel_bd, 1.0);
+
+        let tf = d2d.make_text_format(
+            "Segoe UI",
+            11.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+        let has_scroll = dd.items.len() > visible;
+        let row_r_pad = if has_scroll { 12.0 } else { 6.0 };
+
+        for row in 0..visible {
+            let idx = dd.scroll + row;
+            let Some(item) = dd.items.get(idx) else { break };
+            let ry = pr.top + PopupDropdown::PAD_Y + row as f32 * row_h;
+            let rr = rectf(pr.left + 5.0, ry, (pr.right - pr.left) - 5.0 - row_r_pad, row_h);
+            let is_hov = dd.hovered_idx == Some(idx);
+            if is_hov {
+                d2d.fill_rr(rr, 5.0, surf.ctrl_hover);
+            } else if item.checked {
+                d2d.fill_rr(
+                    rr,
+                    5.0,
+                    if light { Rgba::u8(19, 115, 51, 22) } else { Rgba::u8(33, 54, 46, 150) },
+                );
+            }
+            if item.checked {
+                d2d.draw_checkmark(rr.left + 11.0, ry + row_h * 0.5, 10.0, green_col, 1.7);
+            }
+            let text_col = if item.checked { green_col } else { title_col };
+            d2d.draw_text(
+                &item.label,
+                &tf,
+                rectf(rr.left + 24.0, ry, (rr.right - rr.left) - 28.0, row_h),
+                text_col,
+            );
+        }
+
+        if has_scroll {
+            let track_top = pr.top + PopupDropdown::PAD_Y + 2.0;
+            let track_h = (pr.bottom - pr.top) - PopupDropdown::PAD_Y * 2.0 - 4.0;
+            let thumb_h = (track_h * visible as f32 / dd.items.len() as f32).max(20.0);
+            let max_s = (dd.items.len() - visible).max(1) as f32;
+            let thumb_y = track_top + (track_h - thumb_h) * (dd.scroll as f32 / max_s);
+            let thumb = rectf(pr.right - 6.5, thumb_y, 3.0, thumb_h);
+            d2d.fill_rr(
+                thumb,
+                1.5,
+                if light { Rgba::u8(15, 23, 42, 72) } else { Rgba::u8(255, 255, 255, 76) },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_map_tab(
+        &mut self,
+        d2d: &D2dContext,
+        lay: &PopupLayout,
+        statuses: &HashMap<String, TerritoryStatus>,
+        cfg: &WidgetConfig,
+        light: bool,
+        en: bool,
+        active_source_label: &str,
+        used_fallback: bool,
+        source_error_note: Option<&str>,
+        feed: &EventFeed,
+    ) {
         let inner_map = rectf(
             lay.map_rect.left + 1.0,
             lay.map_rect.top + 1.0,
@@ -702,7 +1215,7 @@ impl PopupState {
             d2d,
             inner_map,
             &self.map_data,
-            &statuses,
+            statuses,
             &self.map_interaction,
             &MapRenderOptions {
                 light_mode: light,
@@ -715,61 +1228,104 @@ impl PopupState {
                 en,
                 lod_thresholds: LodThresholds::default(),
                 lod_mode: LodMode::Auto,
+                show_district_overview: cfg.district_detail_overview,
             },
         );
         self.active_lod = stats.active_level;
-        d2d.stroke_rr(lay.map_rect, 8.0, surf.map_border, 1.0);
 
-        // Floating zoom controls inside map bottom-right
+        // Build overlays from EventFeed (only confirmed categories, never fake trajectories)
+        let proj = MapProjection::from_bounds(self.map_data.bounds, inner_map, 2.0, true, self.zoom, self.pan_x, self.pan_y);
+        let mut overlay_items = Vec::new();
+        if cfg.show_info_feed {
+            let now = SimpleDateTime::now_local();
+            let active_evs = feed.query(&EventFilter {
+                include_ended: false,
+                limit: Some(64),
+                ..Default::default()
+            });
+            let mut by_tid: HashMap<String, MapOverlayItem> = HashMap::new();
+            for ev in active_evs {
+                let age_sec = (now.to_epoch_seconds() - ev.primary_timestamp().to_epoch_seconds()).max(0);
+                let intercepted_recent = ev.status == EventStatus::Intercepted && age_sec <= 60;
+                // Do not clutter the map with `+1/+2` badges for generic administrative alerts;
+                // unread counts live on the `Стрічка (N)` footer button.
+                if !ev.category.is_known() && !intercepted_recent {
+                    continue;
+                }
+                let entry = by_tid.entry(ev.territory_id.clone()).or_insert_with(|| MapOverlayItem {
+                    territory_id: ev.territory_id.clone(),
+                    category: ev.category,
+                    unread_count: 0,
+                    age_label: format_relative_time(ev.primary_timestamp(), now, en)
+                        .replace(" тому", "")
+                        .replace(" ago", ""),
+                    intercepted_recent,
+                });
+                if !ev.is_read {
+                    entry.unread_count += 1;
+                }
+            }
+            overlay_items = by_tid.into_values().collect();
+        }
+        draw_map_overlays(
+            d2d,
+            inner_map,
+            &self.map_data,
+            &proj,
+            &cfg.region_id,
+            &overlay_items,
+            &self.shelters,
+            cfg.show_shelters,
+            light,
+        );
+
+        // Floating badges & zoom controls
         let z_bg = if light { Rgba::u8(255, 255, 255, 212) } else { Rgba::u8(24, 26, 32, 200) };
         let z_hv = if light { Rgba::u8(255, 255, 255, 245) } else { Rgba::u8(42, 45, 54, 236) };
         let z_bd = if light { Rgba::u8(0, 0, 0, 42) } else { Rgba::u8(255, 255, 255, 42) };
         let z_fg = if light { Rgba::hex(0x1f2937, 1.0) } else { Rgba::hex(0xe5e7eb, 1.0) };
 
-        // Subtle LOD indicator badge inside map bottom-left
-        let lod_txt = self.active_lod.display_label(en);
-        let lod_w = (lod_txt.chars().count() as f32 * 6.5 + 18.0).max(62.0);
+        let lod_txt = if cfg.district_detail_overview && self.active_lod == AdminLevel::Oblast && !self.map_data.districts.is_empty() {
+            if en { "Districts" } else { "Райони" }
+        } else {
+            self.active_lod.display_label(en)
+        };
+        let lod_w = (lod_txt.chars().count() as f32 * 6.5 + 18.0).max(58.0);
         let lod_r = rectf(lay.map_rect.left + 10.0, lay.map_rect.bottom - 10.0 - 24.0, lod_w, 24.0);
         d2d.fill_rr(lod_r, 6.0, z_bg);
         d2d.stroke_rr(lod_r, 6.0, z_bd, 1.0);
-        let tf_lod = d2d.make_text_format("Segoe UI", 10.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_lod = d2d.make_text_format("Segoe UI", 10.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         d2d.draw_text(lod_txt, &tf_lod, lod_r, z_fg);
 
-        // Mandatory NEPTUN attribution badge when NEPTUN is active (directly or via fallback)
         let mut left_badge_right = lod_r.right;
         if cfg.provider == "neptun" || active_source_label.to_ascii_uppercase().contains("NEPTUN") {
             let attr_txt = crate::neptun_provider::NeptunProvider::attribution(en);
-            let attr_w = (attr_txt.chars().count() as f32 * 5.8 + 18.0).max(168.0);
+            let attr_w = (attr_txt.chars().count() as f32 * 5.8 + 16.0).max(158.0);
             let attr_r = rectf(left_badge_right + 6.0, lod_r.top, attr_w, 24.0);
             d2d.fill_rr(attr_r, 6.0, z_bg);
             d2d.stroke_rr(attr_r, 6.0, z_bd, 1.0);
-            let tf_attr = d2d.make_text_format("Segoe UI", 9.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let tf_attr = d2d.make_text_format("Segoe UI", 9.2, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             d2d.draw_text(attr_txt, &tf_attr, attr_r, z_fg);
             left_badge_right = attr_r.right;
         }
 
-        // Compact primary-source error badge when failover is active
         if used_fallback {
             if let Some(err_note) = source_error_note.filter(|s| !s.is_empty()) {
-                let short_err: String = if err_note.chars().count() > 28 {
-                    format!("{}…", err_note.chars().take(27).collect::<String>())
+                let short_err: String = if err_note.chars().count() > 24 {
+                    format!("{}…", err_note.chars().take(23).collect::<String>())
                 } else {
                     err_note.to_string()
                 };
-                let badge_txt = if en {
-                    format!("Fallback: {short_err}")
-                } else {
-                    format!("Резерв: {short_err}")
-                };
-                let bw = (badge_txt.chars().count() as f32 * 5.6 + 16.0).min(lay.zoom_out.left - left_badge_right - 14.0);
-                if bw >= 72.0 {
+                let badge_txt = if en { format!("Fallback: {short_err}") } else { format!("Резерв: {short_err}") };
+                let bw = (badge_txt.chars().count() as f32 * 5.5 + 14.0).min(lay.zoom_out.left - left_badge_right - 12.0);
+                if bw >= 68.0 {
                     let br = rectf(left_badge_right + 6.0, lod_r.top, bw, 24.0);
                     let err_bg = if light { Rgba::u8(254, 242, 242, 232) } else { Rgba::u8(62, 28, 34, 224) };
                     let err_bd = if light { Rgba::hex(0xbe185d, 0.7) } else { Rgba::hex(0xf472b6, 0.7) };
                     let err_fg = if light { Rgba::hex(0x9d174d, 1.0) } else { Rgba::hex(0xfbcfe8, 1.0) };
                     d2d.fill_rr(br, 6.0, err_bg);
                     d2d.stroke_rr(br, 6.0, err_bd, 1.0);
-                    let tf_eb = d2d.make_text_format("Segoe UI", 9.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    let tf_eb = d2d.make_text_format("Segoe UI", 9.2, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     d2d.draw_text(&badge_txt, &tf_eb, br, err_fg);
                 }
             }
@@ -788,404 +1344,643 @@ impl PopupState {
         d2d.draw_minus((lay.zoom_out.left + lay.zoom_out.right) / 2.0, (lay.zoom_out.top + lay.zoom_out.bottom) / 2.0, 12.5, z_fg, 1.5);
         draw_zbtn(lay.zoom_in, self.hover_hit == PopupHit::ZoomIn);
         d2d.draw_plus((lay.zoom_in.left + lay.zoom_in.right) / 2.0, (lay.zoom_in.top + lay.zoom_in.bottom) / 2.0, 12.5, z_fg, 1.5);
+    }
 
-        // Legend row + settings toggle button
-        let leg_cy = (lay.settings_btn.top + lay.settings_btn.bottom) / 2.0;
-        let tf_leg = d2d.make_text_format("Segoe UI", 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let leg_col = if light { Rgba::hex(0x4b5563, 1.0) } else { Rgba::hex(0xcbd5e1, 1.0) };
-        let mut lx = 18.0;
-        let legend_items = if en {
-            [
-                (0xd9443b, "Alert", 40.0),
-                (0xf2c14e, "Yellow", 44.0),
-                (0xb77cff, "Nearby", 48.0),
-                (0x56c288, "Your region", 74.0),
-                (0x52525b, "Clear", 38.0),
-            ]
-        } else {
-            [
-                (0xd9443b, "Тривога", 52.0),
-                (0xf2c14e, "Жовтий", 48.0),
-                (0xb77cff, "Поруч", 44.0),
-                (0x56c288, "Ваш регіон", 68.0),
-                (0x52525b, "Тихо", 36.0),
-            ]
+    #[allow(clippy::too_many_arguments)]
+    fn render_feed_tab(
+        &mut self,
+        d2d: &D2dContext,
+        lay: &PopupLayout,
+        surf: &PopupSurface,
+        light: bool,
+        en: bool,
+        title_col: Rgba,
+        sub_col: Rgba,
+        upd_col: Rgba,
+        ico_col: Rgba,
+        feed: &EventFeed,
+    ) {
+        let tf_ctrl = d2d.make_text_format("Segoe UI", 10.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_btn_c = d2d.make_text_format("Segoe UI", 10.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_row_t = d2d.make_text_format("Segoe UI", 11.0, DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_row_s = d2d.make_text_format("Segoe UI", 10.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_row_r = d2d.make_text_format("Cascadia Mono", 9.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_badge = d2d.make_text_format("Segoe UI", 9.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        let obl_lbl = match self.feed_filter.oblast_widget_id.as_deref().and_then(region_by_id) {
+            Some(r) => r.display_short(en).to_string(),
+            None => if en { "All regions" } else { "Усі області" }.to_string(),
         };
-        for (dot_hex, txt, tw) in legend_items {
-            let db = d2d.brush(Rgba::hex(dot_hex, 1.0));
-            unsafe {
-                d2d.dc_rt.FillEllipse(&D2D1_ELLIPSE { point: pt(lx + 4.0, leg_cy), radiusX: 4.0, radiusY: 4.0 }, &db);
-            }
-            d2d.draw_text(txt, &tf_leg, rectf(lx + 14.0, leg_cy - 10.0, tw, 20.0), leg_col);
-            lx += 14.0 + tw + 10.0;
+        let cat_lbl = match self.feed_filter.category {
+            Some(cat) => ThreatCategoryRegistry::global().get(cat).display_short(en).to_string(),
+            None => if en { "All categories" } else { "Усі категорії" }.to_string(),
+        };
+        let draw_dd = |r: D2D_RECT_F, txt: &str, hovered: bool| {
+            d2d.fill_rr(r, 6.0, if hovered { surf.ctrl_hover } else { surf.ctrl_bg });
+            d2d.stroke_rr(r, 6.0, surf.ctrl_border, 1.0);
+            d2d.draw_text(txt, &tf_ctrl, rectf(r.left + 10.0, r.top, (r.right - r.left) - 26.0, 28.0), title_col);
+            d2d.draw_chevron_down(r.right - 13.0, r.top + 14.0, 10.0, ico_col, 1.4);
+        };
+        draw_dd(lay.feed_filter_oblast, &obl_lbl, self.hover_hit == PopupHit::FeedFilterOblast);
+        draw_dd(lay.feed_filter_cat, &cat_lbl, self.hover_hit == PopupHit::FeedFilterCategory);
+
+        d2d.fill_rr(lay.feed_mark_all, 6.0, if self.hover_hit == PopupHit::FeedMarkAllRead { surf.ctrl_hover } else { surf.ctrl_bg });
+        d2d.stroke_rr(lay.feed_mark_all, 6.0, surf.ctrl_border, 1.0);
+        d2d.draw_text(if en { "Mark all read" } else { "Прочитати все" }, &tf_btn_c, lay.feed_mark_all, title_col);
+
+        let all_events = feed.query(&self.feed_filter);
+        let max_scroll = all_events.len().saturating_sub(lay.feed_visible_rows);
+        if self.feed_scroll > max_scroll {
+            self.feed_scroll = max_scroll;
         }
-        let loc_txt = if !geo_note.is_empty() {
-            geo_note.to_string()
-        } else if cfg.auto_geo && !cfg.detected_city.is_empty() {
-            if en {
-                format!("Location: {}", cfg.detected_city)
-            } else {
-                format!("Локація: {}", cfg.detected_city)
-            }
-        } else {
-            String::new()
-        };
-        if !loc_txt.is_empty() {
-            let tf_loc = d2d.make_text_format("Segoe UI", 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            d2d.draw_text(&loc_txt, &tf_loc, rectf(lay.settings_btn.left - 190.0, leg_cy - 10.0, 180.0, 20.0), green_col);
+        self.visible_feed_ids.clear();
+
+        if all_events.is_empty() {
+            d2d.draw_text(
+                if en { "No events matching current filters" } else { "Подій за вибраними фільтрами немає" },
+                &tf_btn_c,
+                lay.feed_list_rect,
+                upd_col,
+            );
+            return;
         }
-
-        // Settings toggle icon button
-        let st_checked = self.drawer_open;
-        let st_fill = if st_checked {
-            if light { Rgba::u8(19, 115, 51, 36) } else { Rgba::u8(33, 54, 46, 224) }
-        } else if self.hover_hit == PopupHit::SettingsToggle {
-            surf.ctrl_hover
-        } else {
-            surf.ctrl_bg
-        };
-        let st_bd = if st_checked { green_col } else { surf.ctrl_border };
-        d2d.fill_rr(lay.settings_btn, 8.0, st_fill);
-        d2d.stroke_rr(lay.settings_btn, 8.0, st_bd, 1.0);
-        d2d.draw_sliders(
-            (lay.settings_btn.left + lay.settings_btn.right) / 2.0,
-            (lay.settings_btn.top + lay.settings_btn.bottom) / 2.0,
-            13.0,
-            ico_col,
-            1.45,
-        );
-
-        // Collapsible 3-row Settings Drawer
-        if self.drawer_open {
-            d2d.fill_rr(lay.drawer_rect, 8.0, surf.drawer_bg);
-            d2d.stroke_rr(lay.drawer_rect, 8.0, surf.drawer_border, 1.0);
-
-            let tf_btn = d2d.make_text_format("Segoe UI", 11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let tf_seg = d2d.make_text_format("Segoe UI", 10.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let tf_lbl = d2d.make_text_format("Segoe UI", 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let fg = if light { Rgba::hex(0x1f2937, 1.0) } else { Rgba::hex(0xe5e7eb, 1.0) };
-
-            // Region dropdown button
-            d2d.fill_rr(lay.region_combo, 8.0, if self.hover_hit == PopupHit::RegionCombo { surf.ctrl_hover } else { surf.ctrl_bg });
-            d2d.stroke_rr(lay.region_combo, 8.0, surf.ctrl_border, 1.0);
-            let tf_cb = d2d.make_text_format("Segoe UI", 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            d2d.draw_text(reg_name, &tf_cb, rectf(lay.region_combo.left + 12.0, lay.region_combo.top, (lay.region_combo.right - lay.region_combo.left) - 34.0, 30.0), title_col);
-            d2d.draw_chevron_down(lay.region_combo.right - 16.0, lay.region_combo.top + 15.0, 11.0, ico_col, 1.5);
-
-            // Ubilling source variant dropdown button
-            d2d.fill_rr(lay.source_combo, 8.0, if self.hover_hit == PopupHit::SourceCombo { surf.ctrl_hover } else { surf.ctrl_bg });
-            d2d.stroke_rr(lay.source_combo, 8.0, surf.ctrl_border, 1.0);
-            let src_btn_txt = if cfg.provider == "neptun" {
-                "NEPTUN".to_string()
-            } else if cfg.provider == "alerts_in_ua" {
-                "Alerts.in.ua v2".to_string()
+        let now = SimpleDateTime::now_local();
+        let reg = ThreatCategoryRegistry::global();
+        let stride = FEED_ROW_HEIGHT + FEED_ROW_GAP;
+        for (vis_idx, ev) in all_events.iter().skip(self.feed_scroll).take(lay.feed_visible_rows).enumerate() {
+            self.visible_feed_ids.push(ev.event_id.clone());
+            let ry = lay.feed_list_rect.top + vis_idx as f32 * stride;
+            let rr = rectf(lay.feed_list_rect.left, ry, lay.feed_list_rect.right - lay.feed_list_rect.left, FEED_ROW_HEIGHT);
+            let row_hov = self.hover_hit == PopupHit::FeedItem(vis_idx);
+            let row_bg = if row_hov {
+                surf.ctrl_hover
+            } else if ev.is_read {
+                if light { Rgba::u8(0, 0, 0, 10) } else { Rgba::u8(255, 255, 255, 10) }
+            } else if light {
+                Rgba::u8(255, 255, 255, 165)
             } else {
-                format!("source: {}", chosen_src.key())
+                Rgba::u8(255, 255, 255, 20)
             };
-            d2d.draw_text(&src_btn_txt, &tf_seg, rectf(lay.source_combo.left + 6.0, lay.source_combo.top, (lay.source_combo.right - lay.source_combo.left) - 24.0, 30.0), title_col);
-            d2d.draw_chevron_down(lay.source_combo.right - 14.0, lay.source_combo.top + 15.0, 11.0, ico_col, 1.5);
+            d2d.fill_rr(rr, 7.0, row_bg);
+            d2d.stroke_rr(rr, 7.0, surf.ctrl_border, 0.8);
 
-            // Auto-geo button
-            let geo_bg = if cfg.auto_geo {
-                if light { Rgba::u8(19, 115, 51, 36) } else { Rgba::u8(33, 54, 46, 224) }
-            } else if self.hover_hit == PopupHit::AutoGeo {
+            let spec = reg.get(ev.category);
+            let cat_col = spec.colors.fg(light);
+            if !ev.is_read {
+                let dot_b = d2d.brush(cat_col);
+                unsafe {
+                    d2d.dc_rt.FillEllipse(&D2D1_ELLIPSE { point: pt(rr.left + 9.0, rr.top + FEED_ROW_HEIGHT * 0.5), radiusX: 3.2, radiusY: 3.2 }, &dot_b);
+                }
+            }
+            d2d.draw_threat_icon(spec.icon, rr.left + 28.0, rr.top + FEED_ROW_HEIGHT * 0.5, 15.0, cat_col, 1.35);
+
+            let tx = rr.left + 46.0;
+            let top_txt = format!("{} · {}", spec.display_name(en), ev.territory_name(en));
+            d2d.draw_text(&top_txt, &tf_row_t, rectf(tx, ry + 5.0, (rr.right - tx - 125.0).max(80.0), 16.0), title_col);
+            d2d.draw_text(ev.summary(en), &tf_row_s, rectf(tx, ry + 21.0, (rr.right - tx - 180.0).max(80.0), 15.0), sub_col);
+
+            let rep_part = ev.reported_at.map(|d| if en { format!("src {}", d.format_hhmm()) } else { format!("дж. {}", d.format_hhmm()) }).unwrap_or_default();
+            let rec_part = if en { format!("rcvd {}", ev.received_at.format_hhmm()) } else { format!("отр. {}", ev.received_at.format_hhmm()) };
+            let meta = if rep_part.is_empty() { format!("{} · {}", ev.source, rec_part) } else { format!("{} · {} · {}", ev.source, rec_part, rep_part) };
+            d2d.draw_text(&meta, &tf_row_s, rectf(tx, ry + 37.0, (rr.right - tx - 12.0).max(80.0), 14.0), upd_col);
+
+            let rel = format_relative_time(ev.primary_timestamp(), now, en);
+            d2d.draw_text(&rel, &tf_row_r, rectf(rr.right - 132.0, ry + 6.0, 120.0, 14.0), upd_col);
+
+            let rel_col = ev.reliability.color(light);
+            let rel_lbl = ev.reliability.display_label(en);
+            let rel_w = (rel_lbl.chars().count() as f32 * 5.6 + 14.0).clamp(58.0, 100.0);
+            let rel_r = rectf(rr.right - 10.0 - rel_w, ry + 24.0, rel_w, 16.0);
+            d2d.fill_rr(rel_r, 4.0, Rgba { r: rel_col.r, g: rel_col.g, b: rel_col.b, a: 0.16 });
+            d2d.stroke_rr(rel_r, 4.0, Rgba { r: rel_col.r, g: rel_col.g, b: rel_col.b, a: 0.65 }, 0.8);
+            d2d.draw_text(rel_lbl, &tf_badge, rel_r, rel_col);
+
+            let st_col = match ev.status {
+                EventStatus::Active => if light { Rgba::hex(0xc42b1c, 1.0) } else { Rgba::hex(0xff7b72, 1.0) },
+                EventStatus::Ended => upd_col,
+                EventStatus::Intercepted => if light { Rgba::hex(0x137333, 1.0) } else { Rgba::hex(0x56c288, 1.0) },
+            };
+            let st_lbl = ev.status.display_label(en);
+            let st_w = (st_lbl.chars().count() as f32 * 5.6 + 14.0).clamp(50.0, 84.0);
+            let st_r = rectf(rel_r.left - 5.0 - st_w, ry + 24.0, st_w, 16.0);
+            d2d.fill_rr(st_r, 4.0, Rgba { r: st_col.r, g: st_col.g, b: st_col.b, a: 0.14 });
+            d2d.stroke_rr(st_r, 4.0, Rgba { r: st_col.r, g: st_col.g, b: st_col.b, a: 0.55 }, 0.8);
+            d2d.draw_text(st_lbl, &tf_badge, st_r, st_col);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_legend_tab(
+        &self,
+        d2d: &D2dContext,
+        lay: &PopupLayout,
+        surf: &PopupSurface,
+        light: bool,
+        en: bool,
+        title_col: Rgba,
+        sub_col: Rgba,
+        upd_col: Rgba,
+    ) {
+        let x0 = lay.map_rect.left + 18.0;
+        let w_in = lay.map_rect.right - lay.map_rect.left - 36.0;
+        let mut y = lay.map_rect.top + if lay.compact { 10.0 } else { 14.0 };
+
+        let tf_h = d2d.make_text_format("Segoe UI", if lay.compact { 15.0 } else { 18.0 }, DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_sub = d2d.make_text_format("Segoe UI", if lay.compact { 10.0 } else { 11.0 }, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_item = d2d.make_text_format("Segoe UI", if lay.compact { 10.5 } else { 12.0 }, DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_badge = d2d.make_text_format("Cascadia Mono", 9.5, DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        d2d.draw_text(if en { "Legend" } else { "Легенда" }, &tf_h, rectf(x0, y, w_in, 24.0), title_col);
+        y += 24.0;
+        d2d.draw_text(
+            if en {
+                "Confirmed aerial target icons and map status markers. Guided bomb (KAB) points down."
+            } else {
+                "Іконки підтверджених повітряних цілей та позначення карти. КАБ — носом донизу."
+            },
+            &tf_sub,
+            rectf(x0, y, w_in, 16.0),
+            upd_col,
+        );
+        y += if lay.compact { 22.0 } else { 26.0 };
+
+        // 2-column grid of all 11 threat categories (Photo 2 style)
+        let reg = ThreatCategoryRegistry::global();
+        let col_w = w_in * 0.5;
+        let row_h = if lay.compact { 24.0 } else { 28.0 };
+        let ico_sz = if lay.compact { 14.0 } else { 17.0 };
+        for (idx, spec) in reg.all().iter().enumerate() {
+            let col = idx % 2;
+            let row = idx / 2;
+            let ix = x0 + col as f32 * col_w;
+            let iy = y + row as f32 * row_h;
+            d2d.draw_threat_icon(spec.icon, ix + 10.0, iy + row_h * 0.5, ico_sz, title_col, 1.35);
+            d2d.draw_text(spec.display_name(en), &tf_item, rectf(ix + 28.0, iy, col_w - 32.0, row_h), title_col);
+        }
+        y += 6.0 * row_h + if lay.compact { 8.0 } else { 12.0 };
+
+        // Divider
+        let sep = d2d.brush(surf.ctrl_border);
+        unsafe {
+            d2d.dc_rt.DrawLine(pt(x0, y), pt(x0 + w_in, y), &sep, 1.0, None);
+        }
+        y += if lay.compact { 8.0 } else { 12.0 };
+
+        // Map notation rows (Photo 2 style, strictly truthful — no fake route arrows)
+        let nr = if lay.compact { 20.0 } else { 24.0 };
+        let notes: [(&str, &str, &str); 4] = [
+            ("age", if en { "Time since last report" } else { "Минуло від останньої згадки" }, if en { "2m" } else { "2 хв" }),
+            ("new", if en { "New unread message arrived" } else { "Щойно прийшло нове повідомлення" }, "+1"),
+            ("int", if en { "Intercepted (only when officially confirmed)" } else { "Збито (лише при явному підтвердженні джерелом)" }, "×"),
+            ("home", if en { "Home — your selected region" } else { "Дім — ваш обраний регіон" }, ""),
+        ];
+        for (i, (kind, desc, glyph)) in notes.iter().enumerate() {
+            let ry = y + i as f32 * nr;
+            let gcx = x0 + 18.0;
+            let gcy = ry + nr * 0.5;
+            match *kind {
+                "age" | "new" => {
+                    d2d.draw_text(glyph, &tf_badge, rectf(x0, ry, 36.0, nr), title_col);
+                }
+                "int" => {
+                    d2d.draw_interception_cross(gcx, gcy, 12.0, title_col, 2.1);
+                }
+                "home" => {
+                    d2d.draw_home_marker(gcx, gcy, 5.2, light);
+                }
+                _ => {}
+            }
+            d2d.draw_text(desc, &tf_sub, rectf(x0 + 44.0, ry, w_in - 48.0, nr), sub_col);
+        }
+
+        // Bottom color status strip
+        let sw_y = lay.map_rect.bottom - if lay.compact { 26.0 } else { 32.0 };
+        let swatches: &[(u32, &str)] = if en {
+            &[
+                (0xb83932, "Alert"),
+                (0x96472c, "Partial"),
+                (0xf2c14e, "Yellow"),
+                (0xb77cff, "Nearby"),
+                (0xf472b6, "Conflict"),
+                (0x4b5563, "No data"),
+                (0x2a2a2d, "Clear"),
+            ]
+        } else {
+            &[
+                (0xb83932, "Тривога"),
+                (0x96472c, "Район/Част."),
+                (0xf2c14e, "Жовтий"),
+                (0xb77cff, "Поруч"),
+                (0xf472b6, "Конфлікт"),
+                (0x4b5563, "Немає"),
+                (0x2a2a2d, "Тихо"),
+            ]
+        };
+        let slot = w_in / swatches.len() as f32;
+        let tf_sw = d2d.make_text_format("Segoe UI", if lay.compact { 8.8 } else { 9.5 }, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        for (i, &(hex, lbl)) in swatches.iter().enumerate() {
+            let sx = x0 + i as f32 * slot;
+            d2d.fill_rr(rectf(sx, sw_y + 5.0, 10.0, 10.0), 2.5, Rgba::hex(hex, 1.0));
+            d2d.stroke_rr(rectf(sx, sw_y + 5.0, 10.0, 10.0), 2.5, surf.ctrl_border, 0.7);
+            d2d.draw_text(lbl, &tf_sw, rectf(sx + 14.0, sw_y, slot - 16.0, 20.0), sub_col);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_settings_tab(
+        &self,
+        d2d: &D2dContext,
+        lay: &PopupLayout,
+        surf: &PopupSurface,
+        light: bool,
+        en: bool,
+        title_col: Rgba,
+        sub_col: Rgba,
+        upd_col: Rgba,
+        ico_col: Rgba,
+        green_col: Rgba,
+        reg_name: &str,
+        cfg: &WidgetConfig,
+        chosen_src: UbillingSource,
+        probe_results: &[ProviderProbeStatus],
+        probe_busy: bool,
+    ) {
+        let tf_btn = d2d.make_text_format("Segoe UI", if lay.compact { 9.5 } else { 10.5 }, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_lbl = d2d.make_text_format("Segoe UI", if lay.compact { 9.5 } else { 10.5 }, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_cb = d2d.make_text_format("Segoe UI", if lay.compact { 10.0 } else { 11.0 }, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let tf_mono = d2d.make_text_format("Cascadia Mono", if lay.compact { 9.0 } else { 9.8 }, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let fg = if light { Rgba::hex(0x1f2937, 1.0) } else { Rgba::hex(0xe5e7eb, 1.0) };
+
+        let draw_btn = |r: D2D_RECT_F, txt: &str, active: bool, hovered: bool| {
+            let bg = if active {
+                if light { Rgba::hex(0x171717, 1.0) } else { Rgba::u8(255, 255, 255, 48) }
+            } else if hovered {
                 surf.ctrl_hover
             } else {
                 surf.ctrl_bg
             };
-            let geo_bd = if cfg.auto_geo { green_col } else { surf.ctrl_border };
-            d2d.fill_rr(lay.auto_geo, 8.0, geo_bg);
-            d2d.stroke_rr(lay.auto_geo, 8.0, geo_bd, 1.0);
-            d2d.draw_crosshair(lay.auto_geo.left + 17.0, lay.auto_geo.top + 15.0, 13.0, green_col, 1.45);
-            d2d.draw_text(if en { "Auto-geo" } else { "Авто-гео" }, &tf_btn, rectf(lay.auto_geo.left + 26.0, lay.auto_geo.top, 60.0, 30.0), if cfg.auto_geo { if light { Rgba::hex(0x0f5223, 1.0) } else { Rgba::hex(0xeafaf1, 1.0) } } else { fg });
-
-            // Refresh icon button
-            d2d.fill_rr(lay.refresh, 8.0, if self.hover_hit == PopupHit::Refresh { surf.ctrl_hover } else { surf.ctrl_bg });
-            d2d.stroke_rr(lay.refresh, 8.0, surf.ctrl_border, 1.0);
-            d2d.draw_refresh((lay.refresh.left + lay.refresh.right) / 2.0, (lay.refresh.top + lay.refresh.bottom) / 2.0, 13.0, ico_col, 1.45);
-
-            // Row 1: Window + segmented theme buttons + detected source + Offset
-            d2d.draw_text(if en { "Win:" } else { "Вікно:" }, &tf_lbl, rectf(lay.drawer_rect.left + 12.0, lay.theme_btns[0].2.top, 42.0, 24.0), leg_col);
-            for (hit, label_uk, r) in lay.theme_btns {
-                let (key, label) = match hit {
-                    PopupHit::ThemeAuto => ("auto", if en { "Auto" } else { label_uk }),
-                    PopupHit::ThemeTransparent => ("transparent", if en { "Glass" } else { label_uk }),
-                    PopupHit::ThemeDark => ("dark", if en { "Dark" } else { label_uk }),
-                    PopupHit::ThemeLight => ("light", if en { "Light" } else { label_uk }),
-                    _ => ("auto", label_uk),
-                };
-                let active = cfg.popup_theme == key;
-                let bg = if active {
-                    if light { Rgba::hex(0x171717, 1.0) } else { Rgba::u8(255, 255, 255, 46) }
-                } else if self.hover_hit == hit {
-                    surf.ctrl_hover
-                } else {
-                    surf.ctrl_bg
-                };
-                let bd = if active {
-                    if light { Rgba::hex(0x171717, 1.0) } else { Rgba::u8(255, 255, 255, 86) }
-                } else {
-                    surf.ctrl_border
-                };
-                let txt_c = if active { Rgba::hex(0xffffff, 1.0) } else { fg };
-                d2d.fill_rr(r, 6.0, bg);
-                d2d.stroke_rr(r, 6.0, bd, 1.0);
-                d2d.draw_text(label, &tf_seg, r, txt_c);
-            }
-            let tf_det = d2d.make_text_format("Cascadia Mono", 10.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            d2d.draw_text(&appearance.localized_source_label(en), &tf_det, lay.detected_rect, green_col);
-
-            d2d.draw_text(if en { "Pos:" } else { "Зсув:" }, &tf_lbl, rectf(lay.nudge_l.left - 34.0, lay.nudge_l.top, 34.0, 24.0), leg_col);
-            d2d.fill_rr(lay.nudge_l, 6.0, if self.hover_hit == PopupHit::NudgeLeft { surf.ctrl_hover } else { surf.ctrl_bg });
-            d2d.stroke_rr(lay.nudge_l, 6.0, surf.ctrl_border, 1.0);
-            d2d.draw_chevron_left((lay.nudge_l.left + lay.nudge_l.right) / 2.0, (lay.nudge_l.top + lay.nudge_l.bottom) / 2.0, 11.0, ico_col, 1.5);
-            d2d.draw_text(&format!("{} px", cfg.offset_x), &tf_seg, lay.offset_lbl, fg);
-            d2d.fill_rr(lay.nudge_r, 6.0, if self.hover_hit == PopupHit::NudgeRight { surf.ctrl_hover } else { surf.ctrl_bg });
-            d2d.stroke_rr(lay.nudge_r, 6.0, surf.ctrl_border, 1.0);
-            d2d.draw_chevron_right((lay.nudge_r.left + lay.nudge_r.right) / 2.0, (lay.nudge_r.top + lay.nudge_r.bottom) / 2.0, 11.0, ico_col, 1.5);
-
-            // Row 2: Checkboxes + Language (UA / EN) + Quit
-            let draw_chk = |r: D2D_RECT_F, label: &str, checked: bool| {
-                let box_r = rectf(r.left, r.top + 5.0, 14.0, 14.0);
-                if checked {
-                    d2d.fill_rr(box_r, 3.0, green_col);
-                    d2d.draw_checkmark(box_r.left + 7.0, box_r.top + 7.0, 10.0, if light { Rgba::hex(0xffffff, 1.0) } else { Rgba::hex(0x0b1a12, 1.0) }, 1.8);
-                } else {
-                    d2d.fill_rr(box_r, 3.0, surf.ctrl_bg);
-                    d2d.stroke_rr(box_r, 3.0, surf.ctrl_border, 1.0);
-                }
-                d2d.draw_text(label, &tf_lbl, rectf(r.left + 20.0, r.top, (r.right - r.left) - 20.0, 24.0), fg);
-            };
-            draw_chk(lay.chk_sound, if en { "Alert sound" } else { "Звук тривоги" }, cfg.sound_enabled);
-            draw_chk(lay.chk_collapse, if en { "Collapse to line" } else { "Згорнути в лінію" }, cfg.collapsed);
-            draw_chk(lay.chk_autostart, if en { "Start with Windows" } else { "Автозапуск з Windows" }, cfg.autostart);
-
-            for (hit, label, r, active) in [
-                (PopupHit::LangUk, "UA", lay.lang_uk, !en),
-                (PopupHit::LangEn, "EN", lay.lang_en, en),
-            ] {
-                let bg = if active {
-                    if light { Rgba::hex(0x171717, 1.0) } else { Rgba::u8(255, 255, 255, 46) }
-                } else if self.hover_hit == hit {
-                    surf.ctrl_hover
-                } else {
-                    surf.ctrl_bg
-                };
-                let bd = if active {
-                    if light { Rgba::hex(0x171717, 1.0) } else { Rgba::u8(255, 255, 255, 86) }
-                } else {
-                    surf.ctrl_border
-                };
-                d2d.fill_rr(r, 6.0, bg);
-                d2d.stroke_rr(r, 6.0, bd, 1.0);
-                d2d.draw_text(label, &tf_seg, r, if active { Rgba::hex(0xffffff, 1.0) } else { fg });
-            }
-
-            let q_hov = self.hover_hit == PopupHit::Quit;
-            let q_bg = if q_hov {
-                if light { Rgba::hex(0xc42b1c, 1.0) } else { Rgba::hex(0xb83932, 1.0) }
-            } else if light {
-                Rgba::u8(196, 43, 28, 30)
+            let bd = if active {
+                if light { Rgba::hex(0x171717, 1.0) } else { Rgba::u8(255, 255, 255, 90) }
             } else {
-                Rgba::u8(184, 57, 50, 72)
+                surf.ctrl_border
             };
-            let q_bd = if light { Rgba::u8(196, 43, 28, 86) } else { Rgba::u8(255, 123, 114, 96) };
-            let q_fg = if q_hov { Rgba::hex(0xffffff, 1.0) } else if light { Rgba::hex(0x9e2419, 1.0) } else { Rgba::hex(0xffbdb8, 1.0) };
-            d2d.fill_rr(lay.quit_btn, 8.0, q_bg);
-            d2d.stroke_rr(lay.quit_btn, 8.0, q_bd, 1.0);
-            d2d.draw_text(if en { "Quit" } else { "Вийти" }, &tf_btn, lay.quit_btn, q_fg);
+            d2d.fill_rr(r, 6.0, bg);
+            d2d.stroke_rr(r, 6.0, bd, 1.0);
+            d2d.draw_text(txt, &tf_btn, r, if active { Rgba::hex(0xffffff, 1.0) } else { fg });
+        };
+
+        // Row 0: Region + Auto-geo + Refresh + UA/EN + Compact + Quit
+        d2d.fill_rr(lay.region_combo, 6.0, if self.hover_hit == PopupHit::RegionCombo { surf.ctrl_hover } else { surf.ctrl_bg });
+        d2d.stroke_rr(lay.region_combo, 6.0, surf.ctrl_border, 1.0);
+        d2d.draw_text(reg_name, &tf_cb, rectf(lay.region_combo.left + 8.0, lay.region_combo.top, (lay.region_combo.right - lay.region_combo.left) - 24.0, lay.region_combo.bottom - lay.region_combo.top), title_col);
+        d2d.draw_chevron_down(lay.region_combo.right - 12.0, (lay.region_combo.top + lay.region_combo.bottom) * 0.5, 10.0, ico_col, 1.4);
+
+        let geo_bg = if cfg.auto_geo {
+            if light { Rgba::u8(19, 115, 51, 36) } else { Rgba::u8(33, 54, 46, 224) }
+        } else if self.hover_hit == PopupHit::AutoGeo { surf.ctrl_hover } else { surf.ctrl_bg };
+        d2d.fill_rr(lay.auto_geo, 6.0, geo_bg);
+        d2d.stroke_rr(lay.auto_geo, 6.0, if cfg.auto_geo { green_col } else { surf.ctrl_border }, 1.0);
+        d2d.draw_text(if en { "Auto-geo" } else { "Авто-гео" }, &tf_btn, lay.auto_geo, if cfg.auto_geo { if light { Rgba::hex(0x0f5223, 1.0) } else { Rgba::hex(0xeafaf1, 1.0) } } else { fg });
+
+        d2d.fill_rr(lay.refresh, 6.0, if self.hover_hit == PopupHit::Refresh { surf.ctrl_hover } else { surf.ctrl_bg });
+        d2d.stroke_rr(lay.refresh, 6.0, surf.ctrl_border, 1.0);
+        d2d.draw_refresh((lay.refresh.left + lay.refresh.right) * 0.5, (lay.refresh.top + lay.refresh.bottom) * 0.5, 12.0, ico_col, 1.4);
+
+        draw_btn(lay.lang_uk, "UA", !en, self.hover_hit == PopupHit::LangUk);
+        draw_btn(lay.lang_en, "EN", en, self.hover_hit == PopupHit::LangEn);
+        draw_btn(lay.chk_compact, if en { "Cmp" } else { "Комп." }, cfg.compact_mode, self.hover_hit == PopupHit::ChkCompact);
+
+        let q_hov = self.hover_hit == PopupHit::Quit;
+        let q_bg = if q_hov { if light { Rgba::hex(0xc42b1c, 1.0) } else { Rgba::hex(0xb83932, 1.0) } } else if light { Rgba::u8(196, 43, 28, 30) } else { Rgba::u8(184, 57, 50, 72) };
+        let q_bd = if light { Rgba::u8(196, 43, 28, 86) } else { Rgba::u8(255, 123, 114, 96) };
+        let q_fg = if q_hov { Rgba::hex(0xffffff, 1.0) } else if light { Rgba::hex(0x9e2419, 1.0) } else { Rgba::hex(0xffbdb8, 1.0) };
+        d2d.fill_rr(lay.quit_btn, 6.0, q_bg);
+        d2d.stroke_rr(lay.quit_btn, 6.0, q_bd, 1.0);
+        d2d.draw_text(if en { "Quit" } else { "Вийти" }, &tf_btn, lay.quit_btn, q_fg);
+
+        // Row 1: Window style + Offset
+        d2d.draw_text(if en { "Win:" } else { "Вікно:" }, &tf_lbl, rectf(lay.map_rect.left + 12.0, lay.theme_btns[0].2.top, 40.0, lay.theme_btns[0].2.bottom - lay.theme_btns[0].2.top), sub_col);
+        for (hit, label_uk, r) in lay.theme_btns {
+            let (key, label) = match hit {
+                PopupHit::ThemeAuto => ("auto", if en { "Auto" } else { label_uk }),
+                PopupHit::ThemeTransparent => ("transparent", if en { "Glass" } else { label_uk }),
+                PopupHit::ThemeDark => ("dark", if en { "Dark" } else { label_uk }),
+                PopupHit::ThemeLight => ("light", if en { "Light" } else { label_uk }),
+                _ => ("auto", label_uk),
+            };
+            draw_btn(r, label, cfg.popup_theme == key, self.hover_hit == hit);
+        }
+        d2d.draw_text(if en { "Pos:" } else { "Зсув:" }, &tf_lbl, rectf(lay.nudge_l.left - 34.0, lay.nudge_l.top, 34.0, lay.nudge_l.bottom - lay.nudge_l.top), sub_col);
+        draw_btn(lay.nudge_l, "<", false, self.hover_hit == PopupHit::NudgeLeft);
+        d2d.draw_text(&format!("{}px", cfg.offset_x), &tf_btn, lay.offset_lbl, fg);
+        draw_btn(lay.nudge_r, ">", false, self.hover_hit == PopupHit::NudgeRight);
+
+        // Row 2: Primary API + Mode + Fallback + Poll interval
+        d2d.fill_rr(lay.source_combo, 6.0, if self.hover_hit == PopupHit::SourceCombo { surf.ctrl_hover } else { surf.ctrl_bg });
+        d2d.stroke_rr(lay.source_combo, 6.0, surf.ctrl_border, 1.0);
+        let src_btn_txt = match cfg.provider.as_str() {
+            "neptun" => "API: NEPTUN".to_string(),
+            "alerts_in_ua" => "API: Alerts.in.ua".to_string(),
+            _ => format!("Ubilling: {}", chosen_src.key()),
+        };
+        d2d.draw_text(&src_btn_txt, &tf_cb, rectf(lay.source_combo.left + 8.0, lay.source_combo.top, (lay.source_combo.right - lay.source_combo.left) - 24.0, lay.source_combo.bottom - lay.source_combo.top), title_col);
+        d2d.draw_chevron_down(lay.source_combo.right - 12.0, (lay.source_combo.top + lay.source_combo.bottom) * 0.5, 10.0, ico_col, 1.4);
+
+        let is_auto = cfg.selection_mode != "manual";
+        draw_btn(lay.mode_toggle, if is_auto { if en { "Mode: Auto" } else { "Авто-режим" } } else { if en { "Mode: Manual" } else { "Ручний" } }, is_auto, self.hover_hit == PopupHit::ModeToggle);
+
+        d2d.fill_rr(lay.fallback_combo, 6.0, if self.hover_hit == PopupHit::FallbackCombo { surf.ctrl_hover } else { surf.ctrl_bg });
+        d2d.stroke_rr(lay.fallback_combo, 6.0, surf.ctrl_border, 1.0);
+        let fb_lbl = match cfg.fallback_provider.as_str() {
+            "neptun" => if en { "FB: NEPTUN" } else { "Рез.: NEPTUN" },
+            "ubilling" => if en { "FB: Ubilling" } else { "Рез.: Ubilling" },
+            "alerts_in_ua" => if en { "FB: AIU v2" } else { "Рез.: AIU v2" },
+            _ => if en { "FB: Off" } else { "Рез.: Вимк." },
+        };
+        d2d.draw_text(fb_lbl, &tf_btn, lay.fallback_combo, fg);
+
+        draw_btn(lay.poll_dec, "-", false, self.hover_hit == PopupHit::PollDec);
+        d2d.draw_text(&format!("{}s", cfg.effective_poll_interval_sec()), &tf_btn, lay.poll_lbl, fg);
+        draw_btn(lay.poll_inc, "+", false, self.hover_hit == PopupHit::PollInc);
+
+        // Row 3: Alerts.in.ua Token (DPAPI protected) + Test Connection
+        let tok_txt = if cfg.has_alerts_in_ua_token() {
+            if en { "Alerts.in.ua token: DPAPI encrypted" } else { "Токен Alerts.in.ua: захищено (DPAPI)" }
+        } else if en {
+            "Alerts.in.ua token: not set"
+        } else {
+            "Токен Alerts.in.ua: не задано"
+        };
+        d2d.draw_text(tok_txt, &tf_lbl, lay.token_lbl, if cfg.has_alerts_in_ua_token() { green_col } else { upd_col });
+        draw_btn(lay.token_paste, if en { "Paste" } else { "Вставити" }, false, self.hover_hit == PopupHit::TokenPaste);
+        draw_btn(lay.token_clear, if en { "Clear" } else { "Очистити" }, false, self.hover_hit == PopupHit::TokenClear);
+        draw_btn(
+            lay.test_conn,
+            if probe_busy {
+                if en { "Testing..." } else { "Тестуємо..." }
+            } else if en {
+                "Test connection"
+            } else {
+                "Тест з'єднання"
+            },
+            probe_busy,
+            self.hover_hit == PopupHit::TestConnection,
+        );
+
+        // Row 4: Live provider health strip
+        d2d.fill_rr(lay.probe_strip, 6.0, if light { Rgba::u8(0, 0, 0, 12) } else { Rgba::u8(255, 255, 255, 12) });
+        d2d.stroke_rr(lay.probe_strip, 6.0, surf.ctrl_border, 0.8);
+        if probe_results.is_empty() {
+            d2d.draw_text(
+                if en { "Click 'Test connection' to check NEPTUN, Ubilling, and Alerts.in.ua" } else { "Натисніть «Тест з'єднання» для перевірки NEPTUN, Ubilling та Alerts.in.ua" },
+                &tf_mono,
+                rectf(lay.probe_strip.left + 10.0, lay.probe_strip.top, lay.probe_strip.right - lay.probe_strip.left - 20.0, lay.probe_strip.bottom - lay.probe_strip.top),
+                upd_col,
+            );
+        } else {
+            let slot_w = (lay.probe_strip.right - lay.probe_strip.left - 16.0) / probe_results.len().max(1) as f32;
+            for (i, p) in probe_results.iter().enumerate() {
+                let px = lay.probe_strip.left + 8.0 + i as f32 * slot_w;
+                let col = if p.ok { green_col } else if light { Rgba::hex(0xc42b1c, 1.0) } else { Rgba::hex(0xff7b72, 1.0) };
+                let s = format!("{}: {} ({})", p.display_name, p.detail, p.checked_at.format_hhmm());
+                d2d.draw_text(&s, &tf_mono, rectf(px, lay.probe_strip.top, slot_w - 6.0, lay.probe_strip.bottom - lay.probe_strip.top), col);
+            }
         }
 
-        // Hover tooltip over map (oblasts, districts, hromadas, or foreign neighbor regions)
-        if !self.drag_moved && contains(lay.map_rect, self.hover_pos.0, self.hover_pos.1) && self.hover_hit == PopupHit::Map {
-            let lines: Vec<String> = if let Some(ref hid) = self.map_interaction.hovered_id {
-                if let Some(feat) = self.map_data.feature_by_id(hid) {
-                    let mut out = vec![feat.display_name(en).to_string()];
-                    let meta_line = match feat.level {
-                        AdminLevel::Oblast => feat.level.singular_label(en).to_string(),
-                        AdminLevel::District => {
-                            let parent = feat
-                                .oblast_id
-                                .as_deref()
-                                .and_then(|oid| self.map_data.feature_by_id(oid))
-                                .map(|p| p.display_name(en));
-                            match parent {
-                                Some(pn) => format!("{} · {}", feat.level.singular_label(en), pn),
-                                None => feat.level.singular_label(en).to_string(),
-                            }
-                        }
-                        AdminLevel::Hromada => {
-                            let parent = feat
-                                .district_id
-                                .as_deref()
-                                .and_then(|did| self.map_data.feature_by_id(did))
-                                .map(|p| p.display_name(en));
-                            match parent {
-                                Some(pn) => format!("{} · {}", feat.level.singular_label(en), pn),
-                                None => feat.level.singular_label(en).to_string(),
-                            }
-                        }
-                    };
-                    out.push(meta_line);
+        // Row 5+: Checkboxes for Layers & Notifications
+        let draw_chk = |r: D2D_RECT_F, label: &str, checked: bool, hovered: bool| {
+            let cy = (r.top + r.bottom) * 0.5;
+            let box_r = rectf(r.left, cy - 6.5, 13.0, 13.0);
+            if checked {
+                d2d.fill_rr(box_r, 3.0, green_col);
+                d2d.draw_checkmark(box_r.left + 6.5, box_r.top + 6.5, 9.5, if light { Rgba::hex(0xffffff, 1.0) } else { Rgba::hex(0x0b1a12, 1.0) }, 1.7);
+            } else {
+                d2d.fill_rr(box_r, 3.0, if hovered { surf.ctrl_hover } else { surf.ctrl_bg });
+                d2d.stroke_rr(box_r, 3.0, surf.ctrl_border, 1.0);
+            }
+            d2d.draw_text(label, &tf_lbl, rectf(r.left + 19.0, r.top, (r.right - r.left) - 19.0, r.bottom - r.top), fg);
+        };
+        draw_chk(lay.chk_district_ov, if en { "District-level alerts on map" } else { "Райони тривоги на карті" }, cfg.district_detail_overview, self.hover_hit == PopupHit::ChkDistrictOverview);
+        draw_chk(lay.chk_shelters, if en { "Shelters layer (local JSON)" } else { "Шар укриттів (локальний JSON)" }, cfg.show_shelters, self.hover_hit == PopupHit::ChkShelters);
+        draw_chk(lay.chk_info_feed, if en { "Info event feed" } else { "Інформаційні повідомлення" }, cfg.show_info_feed, self.hover_hit == PopupHit::ChkInfoFeed);
+        draw_chk(lay.chk_collapse, if en { "Collapse taskbar pill to line" } else { "Згорнути індикатор у лінію" }, cfg.collapsed, self.hover_hit == PopupHit::ChkCollapse);
+        draw_chk(lay.chk_autostart, if en { "Start with Windows" } else { "Автозапуск з Windows" }, cfg.autostart, self.hover_hit == PopupHit::ChkAutostart);
 
-                    let wid_opt = feat
-                        .widget_id
-                        .as_deref()
-                        .or_else(|| self.map_data.widget_id_for_territory(&feat.id));
-                    let direct_rec = provider_resp.and_then(|pr| pr.records.get(&feat.id));
-                    if let Some(rec) = direct_rec.filter(|_| feat.level != AdminLevel::Oblast) {
-                        let line_st = match rec.state {
-                            TerritoryAlertState::Alert => {
-                                let dur = rec
-                                    .changed_at
-                                    .as_deref()
-                                    .map(|s| format_duration_lang(s, None, en))
-                                    .unwrap_or_default();
-                                if dur.is_empty() {
-                                    if en { "Alert active" } else { "Триває тривога" }.to_string()
-                                } else if en {
-                                    format!("Alert active · {dur}")
-                                } else {
-                                    format!("Триває тривога · {dur}")
-                                }
-                            }
-                            TerritoryAlertState::PartialAlert => {
-                                if en { "Partial alert" } else { "Часткова тривога" }.to_string()
-                            }
-                            TerritoryAlertState::Warning => {
-                                if en { "Yellow alert level" } else { "Жовтий рівень загрози" }.to_string()
-                            }
-                            TerritoryAlertState::Uncertain => {
-                                if en { "Conflicting sources" } else { "Конфлікт джерел" }.to_string()
-                            }
-                            TerritoryAlertState::Clear => {
-                                if en { "No alert" } else { "Тривоги немає" }.to_string()
-                            }
-                            TerritoryAlertState::NoData => {
-                                if en { "No data" } else { "Немає даних" }.to_string()
-                            }
-                        };
-                        out.push(line_st);
-                    } else if let Some(rid) = wid_opt {
-                        let line_st = if let Some(pr) = provider_resp {
-                            match pr.state_for_widget_id(rid) {
-                                TerritoryAlertState::Alert => {
-                                    let dur = changed_at
-                                        .get(rid)
-                                        .map(|s| format_duration_lang(s, None, en))
-                                        .unwrap_or_default();
-                                    if dur.is_empty() {
-                                        if en { "Alert active" } else { "Триває тривога" }.to_string()
-                                    } else if en {
-                                        format!("Alert active · {dur}")
-                                    } else {
-                                        format!("Триває тривога · {dur}")
-                                    }
-                                }
-                                TerritoryAlertState::PartialAlert => {
-                                    if en { "Partial alert" } else { "Часткова тривога" }.to_string()
-                                }
-                                TerritoryAlertState::Warning => {
-                                    if en { "Yellow alert level" } else { "Жовтий рівень загрози" }.to_string()
-                                }
-                                TerritoryAlertState::Uncertain => {
-                                    if en { "Conflicting sources" } else { "Конфлікт джерел" }.to_string()
-                                }
-                                TerritoryAlertState::Clear if rid == status.region_id => {
-                                    let nb_a: Vec<&str> = neighbors_of(rid)
-                                        .iter()
-                                        .copied()
-                                        .filter(|n| pr.state_for_widget_id(n).is_active_threat())
-                                        .map(|n| region_by_id(n).map(|i| i.display_short(en)).unwrap_or(n))
-                                        .collect();
-                                    if nb_a.is_empty() {
-                                        if en { "No alert" } else { "Тривоги немає" }.to_string()
-                                    } else if en {
-                                        format!("Alert nearby: {}", nb_a.join(", "))
-                                    } else {
-                                        format!("Поруч тривога: {}", nb_a.join(", "))
-                                    }
-                                }
-                                TerritoryAlertState::Clear => {
-                                    if en { "No alert" } else { "Тривоги немає" }.to_string()
-                                }
-                                TerritoryAlertState::NoData => {
-                                    if en { "No data" } else { "Немає даних" }.to_string()
-                                }
-                            }
-                        } else if !alerts.contains_key(rid) {
-                            if en { "No data" } else { "Немає даних" }.to_string()
-                        } else if *alerts.get(rid).unwrap_or(&false) {
-                            let dur = changed_at
-                                .get(rid)
-                                .map(|s| format_duration_lang(s, None, en))
-                                .unwrap_or_default();
-                            if dur.is_empty() {
-                                if en { "Alert active" } else { "Триває тривога" }.to_string()
-                            } else if en {
-                                format!("Alert active · {dur}")
-                            } else {
-                                format!("Триває тривога · {dur}")
-                            }
-                        } else if rid == status.region_id {
-                            let nb_a: Vec<&str> = neighbors_of(rid)
-                                .iter()
-                                .copied()
-                                .filter(|n| *alerts.get(n).unwrap_or(&false))
-                                .map(|n| region_by_id(n).map(|i| i.display_short(en)).unwrap_or(n))
-                                .collect();
-                            if nb_a.is_empty() {
-                                if en { "No alert" } else { "Тривоги немає" }.to_string()
-                            } else if en {
-                                format!("Alert nearby: {}", nb_a.join(", "))
-                            } else {
-                                format!("Поруч тривога: {}", nb_a.join(", "))
-                            }
-                        } else {
-                            if en { "No alert" } else { "Тривоги немає" }.to_string()
-                        };
-                        out.push(line_st);
+        draw_chk(lay.chk_notify_alert, if en { "Notify: official alert" } else { "Сповіщення: нова тривога" }, cfg.notify_official_alert, self.hover_hit == PopupHit::ChkNotifyAlert);
+        draw_chk(lay.chk_notify_status, if en { "Notify: status change" } else { "Сповіщення: зміна статусу" }, cfg.notify_status_change, self.hover_hit == PopupHit::ChkNotifyStatus);
+        draw_chk(lay.chk_notify_error, if en { "Notify: source errors" } else { "Сповіщення: помилки джерел" }, cfg.notify_source_error, self.hover_hit == PopupHit::ChkNotifyError);
+        draw_chk(lay.chk_sound, if en { "Siren sound (official only)" } else { "Звук сирени (лише офіційна)" }, cfg.sound_enabled, self.hover_hit == PopupHit::ChkSound);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_map_tooltip(
+        &self,
+        d2d: &D2dContext,
+        lay: &PopupLayout,
+        status: &RegionStatus,
+        alerts: &HashMap<&'static str, bool>,
+        provider_resp: Option<&ProviderResponse>,
+        changed_at: &HashMap<&'static str, String>,
+        light: bool,
+        en: bool,
+        title_col: Rgba,
+        sub_col: Rgba,
+        _has_district_statuses: bool,
+    ) {
+        let mut tooltip_cat: Option<ThreatCategoryId> = None;
+        let lines: Vec<String> = if let Some(ref hid) = self.map_interaction.hovered_id {
+            if let Some(feat) = self.map_data.feature_by_id(hid) {
+                let mut out = vec![feat.display_name(en).to_string()];
+                let meta_line = match feat.level {
+                    AdminLevel::Oblast => feat.level.singular_label(en).to_string(),
+                    AdminLevel::District => {
+                        let parent = feat.oblast_id.as_deref().and_then(|oid| self.map_data.feature_by_id(oid)).map(|p| p.display_name(en));
+                        match parent {
+                            Some(pn) => format!("{} · {}", feat.level.singular_label(en), pn),
+                            None => feat.level.singular_label(en).to_string(),
+                        }
                     }
-                    out.push(if en { "Click — select territory" } else { "Клік — обрати територію" }.to_string());
-                    out
-                } else {
-                    vec![]
+                    AdminLevel::Hromada => {
+                        let parent = feat.district_id.as_deref().and_then(|did| self.map_data.feature_by_id(did)).map(|p| p.display_name(en));
+                        match parent {
+                            Some(pn) => format!("{} · {}", feat.level.singular_label(en), pn),
+                            None => feat.level.singular_label(en).to_string(),
+                        }
+                    }
+                };
+                out.push(meta_line);
+
+                let wid_opt = feat.widget_id.as_deref().or_else(|| self.map_data.widget_id_for_territory(&feat.id));
+                let direct_rec = provider_resp.and_then(|pr| pr.records.get(&feat.id));
+                let cat_rec = direct_rec.or_else(|| wid_opt.and_then(|rid| provider_resp.and_then(|pr| pr.record_for_widget_id(rid))));
+                if let Some(rec) = cat_rec {
+                    if rec.state.is_active_threat() {
+                        tooltip_cat = rec.threat_category;
+                    }
                 }
-            } else if let Some(ref nb_id) = self.hover_neighbor {
-                crate::regions::load_neighbor_data()
-                    .regions
-                    .iter()
-                    .find(|n| n.id == *nb_id)
-                    .map(|n| vec![country_display(&n.country_iso, &n.country_uk, en).to_string(), n.name.clone()])
-                    .unwrap_or_default()
+                if let Some(rec) = direct_rec.filter(|_| feat.level != AdminLevel::Oblast) {
+                    let line_st = match rec.state {
+                        TerritoryAlertState::Alert => {
+                            let dur = rec.changed_at.as_deref().map(|s| format_duration_lang(s, None, en)).unwrap_or_default();
+                            if dur.is_empty() { if en { "Alert active" } else { "Триває тривога" }.to_string() } else if en { format!("Alert active · {dur}") } else { format!("Триває тривога · {dur}") }
+                        }
+                        TerritoryAlertState::PartialAlert => if en { "Partial alert" } else { "Часткова тривога" }.to_string(),
+                        TerritoryAlertState::Warning => if en { "Yellow alert level" } else { "Жовтий рівень загрози" }.to_string(),
+                        TerritoryAlertState::Uncertain => if en { "Conflicting sources" } else { "Конфлікт джерел" }.to_string(),
+                        TerritoryAlertState::Clear => if en { "No alert" } else { "Тривоги немає" }.to_string(),
+                        TerritoryAlertState::NoData => if en { "No data" } else { "Немає даних" }.to_string(),
+                    };
+                    out.push(line_st);
+                } else if let Some(rid) = wid_opt {
+                    let line_st = if let Some(pr) = provider_resp {
+                        match pr.state_for_widget_id(rid) {
+                            TerritoryAlertState::Alert => {
+                                let dur = changed_at.get(rid).map(|s| format_duration_lang(s, None, en)).unwrap_or_default();
+                                if dur.is_empty() { if en { "Alert active" } else { "Триває тривога" }.to_string() } else if en { format!("Alert active · {dur}") } else { format!("Триває тривога · {dur}") }
+                            }
+                            TerritoryAlertState::PartialAlert => if en { "Partial alert" } else { "Часткова тривога" }.to_string(),
+                            TerritoryAlertState::Warning => if en { "Yellow alert level" } else { "Жовтий рівень загрози" }.to_string(),
+                            TerritoryAlertState::Uncertain => if en { "Conflicting sources" } else { "Конфлікт джерел" }.to_string(),
+                            TerritoryAlertState::Clear if rid == status.region_id => {
+                                let nb_a: Vec<&str> = neighbors_of(rid).iter().copied().filter(|n| pr.state_for_widget_id(n).is_active_threat()).map(|n| region_by_id(n).map(|i| i.display_short(en)).unwrap_or(n)).collect();
+                                if nb_a.is_empty() { if en { "No alert" } else { "Тривоги немає" }.to_string() } else if en { format!("Alert nearby: {}", nb_a.join(", ")) } else { format!("Поруч тривога: {}", nb_a.join(", ")) }
+                            }
+                            TerritoryAlertState::Clear => if en { "No alert" } else { "Тривоги немає" }.to_string(),
+                            TerritoryAlertState::NoData => if en { "No data" } else { "Немає даних" }.to_string(),
+                        }
+                    } else if !alerts.contains_key(rid) {
+                        if en { "No data" } else { "Немає даних" }.to_string()
+                    } else if *alerts.get(rid).unwrap_or(&false) {
+                        if en { "Alert active" } else { "Триває тривога" }.to_string()
+                    } else {
+                        if en { "No alert" } else { "Тривоги немає" }.to_string()
+                    };
+                    out.push(line_st);
+                }
+                out.push(if en { "Click — select territory" } else { "Клік — обрати територію" }.to_string());
+                out
             } else {
                 vec![]
-            };
+            }
+        } else if let Some(ref nb_id) = self.hover_neighbor {
+            crate::regions::load_neighbor_data()
+                .regions
+                .iter()
+                .find(|n| n.id == *nb_id)
+                .map(|n| vec![country_display(&n.country_iso, &n.country_uk, en).to_string(), n.name.clone()])
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
 
-            if !lines.is_empty() {
-                let tw = 224.0;
-                let th = 14.0 + lines.len() as f32 * 16.0;
-                let mut tx = self.hover_pos.0 + 14.0;
-                let mut ty = self.hover_pos.1 + 14.0;
-                if tx + tw > lay.map_rect.right - 6.0 {
-                    tx = self.hover_pos.0 - tw - 10.0;
+        if !lines.is_empty() {
+            let extra_cat_h = if tooltip_cat.is_some() { 18.0 } else { 0.0 };
+            let tw = 224.0;
+            let th = 14.0 + lines.len() as f32 * 16.0 + extra_cat_h;
+            let mut tx = self.hover_pos.0 + 14.0;
+            let mut ty = self.hover_pos.1 + 14.0;
+            if tx + tw > lay.map_rect.right - 6.0 { tx = self.hover_pos.0 - tw - 10.0; }
+            if ty + th > lay.map_rect.bottom - 6.0 { ty = self.hover_pos.1 - th - 10.0; }
+            let tr = rectf(tx, ty, tw, th);
+            d2d.fill_rr(tr, 6.0, if light { Rgba::u8(255, 255, 255, 240) } else { Rgba::u8(24, 24, 28, 238) });
+            d2d.stroke_rr(tr, 6.0, if light { Rgba::u8(0, 0, 0, 42) } else { Rgba::u8(255, 255, 255, 42) }, 1.0);
+            let tf_tt = d2d.make_text_format("Segoe UI", 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let hint_idx = lines.len().saturating_sub(1);
+            let mut row_y = ty + 7.0;
+            for (i, line) in lines.iter().enumerate() {
+                if i == hint_idx {
+                    if let Some(cat) = tooltip_cat {
+                        let spec = ThreatCategoryRegistry::global().get(cat);
+                        let fg = spec.colors.fg(light);
+                        d2d.draw_threat_icon(spec.icon, tx + 16.0, row_y + 8.0, 12.0, fg, 1.3);
+                        d2d.draw_text(spec.display_name(en), &tf_tt, rectf(tx + 28.0, row_y, tw - 37.0, 16.0), fg);
+                        row_y += 18.0;
+                    }
                 }
-                if ty + th > lay.map_rect.bottom - 6.0 {
-                    ty = self.hover_pos.1 - th - 10.0;
-                }
-                let tr = rectf(tx, ty, tw, th);
-                let tt_bg = if light { Rgba::u8(255, 255, 255, 240) } else { Rgba::u8(24, 24, 28, 238) };
-                let tt_bd = if light { Rgba::u8(0, 0, 0, 42) } else { Rgba::u8(255, 255, 255, 42) };
-                d2d.fill_rr(tr, 6.0, tt_bg);
-                d2d.stroke_rr(tr, 6.0, tt_bd, 1.0);
-                let tf_tt = d2d.make_text_format("Segoe UI", 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                for (i, line) in lines.iter().enumerate() {
-                    let col = if i == 0 { title_col } else { sub_col };
-                    d2d.draw_text(line, &tf_tt, rectf(tx + 9.0, ty + 7.0 + i as f32 * 16.0, tw - 18.0, 16.0), col);
-                }
+                d2d.draw_text(line, &tf_tt, rectf(tx + 9.0, row_y, tw - 18.0, 16.0), if i == 0 { title_col } else { sub_col });
+                row_y += 16.0;
             }
         }
+    }
+}
 
-        self.surface.end_draw_and_present(d2d, hwnd, px, py);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inside(outer: D2D_RECT_F, inner: D2D_RECT_F) -> bool {
+        inner.left >= outer.left - 0.5
+            && inner.right <= outer.right + 0.5
+            && inner.top >= outer.top - 0.5
+            && inner.bottom <= outer.bottom + 0.5
+    }
+
+    fn overlaps(a: D2D_RECT_F, b: D2D_RECT_F) -> bool {
+        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+    }
+
+    #[test]
+    fn test_popup_layout_standard_bounds_and_no_overlap() {
+        let lay = PopupLayout::compute(false, 1920, 1080, true);
+        assert!(!lay.compact);
+        let win = rectf(0.0, 0.0, lay.w, lay.h);
+        assert!(inside(win, lay.close_btn));
+        assert!(inside(win, lay.map_rect));
+        assert!(inside(win, lay.feed_btn));
+        assert!(inside(win, lay.legend_btn));
+        assert!(inside(win, lay.settings_btn));
+        assert!(!overlaps(lay.feed_btn, lay.legend_btn));
+        assert!(!overlaps(lay.legend_btn, lay.settings_btn));
+        assert!(inside(lay.map_rect, lay.chk_autostart));
+        assert!(inside(lay.map_rect, lay.chk_sound));
+        assert!(inside(lay.map_rect, lay.region_combo));
+        assert!(inside(lay.map_rect, lay.test_conn));
+        assert!(!overlaps(lay.source_combo, lay.mode_toggle));
+        assert!(!overlaps(lay.mode_toggle, lay.fallback_combo));
+    }
+
+    #[test]
+    fn test_popup_layout_compact_mode_auto_and_forced() {
+        let auto_cmp = PopupLayout::compute(false, 680, 520, false);
+        assert!(auto_cmp.compact);
+        let forced_cmp = PopupLayout::compute(true, 1920, 1080, false);
+        assert!(forced_cmp.compact);
+        let win = rectf(0.0, 0.0, forced_cmp.w, forced_cmp.h);
+        assert!(inside(win, forced_cmp.map_rect));
+        assert!(inside(win, forced_cmp.feed_btn));
+        assert!(inside(win, forced_cmp.legend_btn));
+        assert!(inside(win, forced_cmp.settings_btn));
+        assert!(!overlaps(forced_cmp.feed_btn, forced_cmp.legend_btn));
+        assert!(!overlaps(forced_cmp.legend_btn, forced_cmp.settings_btn));
+        assert!(inside(forced_cmp.map_rect, forced_cmp.chk_autostart));
+        assert!(inside(forced_cmp.map_rect, forced_cmp.probe_strip));
+        assert!(forced_cmp.feed_visible_rows >= 3);
+    }
+
+    #[test]
+    fn test_custom_dropdown_bounds_and_hit_testing() {
+        let items: Vec<DropdownItem> = (0..18)
+            .map(|i| DropdownItem {
+                label: format!("Область #{i}"),
+                checked: i == 5,
+                action_id: 1000 + i,
+            })
+            .collect();
+        let mut dd = PopupDropdown {
+            kind: PopupDropdownKind::Region,
+            anchor: rectf(28.0, 420.0, 180.0, 28.0),
+            items,
+            scroll: 0,
+            hovered_idx: None,
+        };
+        let win = rectf(0.0, 0.0, POPUP_WIDTH as f32, POPUP_HEIGHT as f32);
+        let (pr, visible, row_h) = dd.panel_rect(win.right, win.bottom);
+        assert!(inside(win, pr));
+        assert_eq!(visible, PopupDropdown::MAX_VISIBLE);
+        assert_eq!(dd.hit_test_item(pr.left + 12.0, pr.top + PopupDropdown::PAD_Y + row_h * 0.5, win.right, win.bottom), Some(0));
+
+        dd.scroll = 5;
+        assert_eq!(dd.hit_test_item(pr.left + 12.0, pr.top + PopupDropdown::PAD_Y + row_h * 0.5, win.right, win.bottom), Some(5));
+        assert!(!dd.contains_point(win.right - 2.0, 2.0, win.right, win.bottom));
     }
 }

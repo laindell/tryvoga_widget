@@ -528,14 +528,25 @@ fn cached_neptun_provider() -> Arc<NeptunProvider> {
 
 pub fn fetch_alerts_managed(cfg: &WidgetConfig) -> AlertSnapshot {
     let mode = ProviderSelectionMode::from_key_or_default(&cfg.selection_mode);
-    let fallback_id = if cfg.fallback_provider == "none" || cfg.fallback_provider == cfg.provider {
-        None
+    // In Auto mode with sub-oblast district overview enabled, prefer district-capable NEPTUN
+    // over oblast-only Ubilling so partial oblast alerts highlight only alerted raions.
+    let (primary_id, fallback_id) = if mode == ProviderSelectionMode::Auto
+        && cfg.district_detail_overview
+        && cfg.provider == "ubilling"
+        && cfg.fallback_provider == "neptun"
+    {
+        ("neptun".to_string(), Some("ubilling".to_string()))
     } else {
-        Some(cfg.fallback_provider.clone())
+        let fb = if cfg.fallback_provider == "none" || cfg.fallback_provider == cfg.provider {
+            None
+        } else {
+            Some(cfg.fallback_provider.clone())
+        };
+        (cfg.provider.clone(), fb)
     };
     let mgr_cfg = ProviderManagerConfig {
         mode,
-        primary_id: cfg.provider.clone(),
+        primary_id: primary_id.clone(),
         fallback_id,
         freshness: FreshnessPolicy::default(),
     };
@@ -548,14 +559,15 @@ pub fn fetch_alerts_managed(cfg: &WidgetConfig) -> AlertSnapshot {
     };
 
     mgr.set_config(mgr_cfg);
-    mgr.register(Arc::new(UbillingProvider::from_source_key(
-        &cfg.ubilling_source,
-    )));
-    mgr.register(cached_neptun_provider());
+    mgr.register_with_id(
+        "ubilling",
+        Arc::new(UbillingProvider::from_source_key(&cfg.ubilling_source)),
+    );
+    mgr.register_with_id("neptun", cached_neptun_provider());
     let token = cfg.effective_alerts_in_ua_token();
     if !token.is_empty() || cfg.provider == "alerts_in_ua" || cfg.fallback_provider == "alerts_in_ua" {
         if let Some(aiu) = cached_aiu_provider(&token) {
-            mgr.register(aiu);
+            mgr.register_with_id("alerts_in_ua", aiu);
         }
     }
 
@@ -563,8 +575,7 @@ pub fn fetch_alerts_managed(cfg: &WidgetConfig) -> AlertSnapshot {
     if let Some(ref pe) = res.primary_error {
         if res.used_fallback {
             log_warn(&format!(
-                "Primary provider '{}' failed ({pe}); switched to fallback '{}'",
-                cfg.provider,
+                "Primary provider '{primary_id}' failed ({pe}); switched to fallback '{}'",
                 res.active_provider_id.as_deref().unwrap_or("?")
             ));
         }

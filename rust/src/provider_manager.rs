@@ -21,6 +21,7 @@ use crate::provider::{
     ProviderResponse, ProviderSourceInfo, ResponseTiming, TerritoryAlertRecord,
     TerritoryAlertState,
 };
+use crate::threat_categories::ThreatCategoryId;
 
 // ============================================================================
 // Configuration & clock abstraction
@@ -301,6 +302,7 @@ pub fn reconcile_responses(
 
         let mut known_states: Vec<(String, TerritoryAlertState)> = Vec::new();
         let mut distinct_states: HashSet<TerritoryAlertState> = HashSet::new();
+        let mut distinct_categories: HashSet<ThreatCategoryId> = HashSet::new();
         let mut changed_at = base.changed_at.clone();
         let mut alert_type = base.alert_type.clone();
         let mut raw_name = base.raw_name.clone();
@@ -315,6 +317,9 @@ pub fn reconcile_responses(
             }
             if raw_name.is_none() && rec.raw_name.is_some() {
                 raw_name = rec.raw_name.clone();
+            }
+            if let Some(cat) = rec.threat_category {
+                distinct_categories.insert(cat);
             }
             if rec.state != TerritoryAlertState::NoData {
                 known_states.push((sources_used[*src_idx].clone(), rec.state));
@@ -334,6 +339,15 @@ pub fn reconcile_responses(
                 observations: known_states,
             });
             TerritoryAlertState::Uncertain
+        };
+
+        let final_threat_category = if distinct_categories.is_empty() {
+            None
+        } else if distinct_categories.len() == 1 {
+            distinct_categories.into_iter().next()
+        } else {
+            // Preserve uncertainty when providers report conflicting categories
+            Some(ThreatCategoryId::Unknown)
         };
 
         if let Some(ref wid) = widget_id {
@@ -359,6 +373,7 @@ pub fn reconcile_responses(
                 } else {
                     alert_type
                 },
+                threat_category: final_threat_category,
                 raw_name,
             },
         );
@@ -455,8 +470,13 @@ impl ProviderManager {
     }
 
     pub fn register(&mut self, provider: Arc<dyn AlertProvider>) {
+        let id = provider.source_info().id;
+        self.register_with_id(id, provider);
+    }
+
+    pub fn register_with_id(&mut self, id: impl Into<String>, provider: Arc<dyn AlertProvider>) {
+        let id = id.into();
         let info = provider.source_info();
-        let id = info.id.clone();
         self.health
             .entry(id.clone())
             .or_insert_with(|| ProviderHealth::new(&info));
@@ -468,9 +488,13 @@ impl ProviderManager {
     }
 
     fn get_provider(&self, id: &str) -> Option<Arc<dyn AlertProvider>> {
+        if let Some((_, p)) = self.providers.iter().find(|(pid, _)| pid == id) {
+            return Some(Arc::clone(p));
+        }
+        let prefix = format!("{id}:");
         self.providers
             .iter()
-            .find(|(pid, _)| pid == id)
+            .find(|(pid, _)| pid.starts_with(&prefix))
             .map(|(_, p)| Arc::clone(p))
     }
 
@@ -1033,5 +1057,50 @@ mod tests {
         let st = crate::api::evaluate_region_status("rivne", Some(&snap), None);
         assert_eq!(st.level, crate::api::AlertLevel::Uncertain);
         assert_eq!(snap.conflicts.len(), 1);
+    }
+
+    #[test]
+    fn test_logical_provider_keys_resolve_versioned_provider_ids() {
+        let cfg = ProviderManagerConfig {
+            mode: ProviderSelectionMode::Auto,
+            primary_id: "neptun".to_string(),
+            fallback_id: Some("ubilling".to_string()),
+            freshness: FreshnessPolicy {
+                max_source_age_sec: 300,
+                max_cache_age_sec: 120,
+            },
+        };
+        let mut mgr = ProviderManager::with_clock(cfg, fixed_clock(2026, 12, 28, 1, 15, 0));
+        mgr.register_with_id(
+            "neptun",
+            DynamicProvider::ok("neptun:v1", "NEPTUN (neptun.in.ua)", FRESH_PRIMARY_JSON, NOW_DT),
+        );
+        let res = mgr.fetch(FetchOptions::default());
+        assert!(res.has_data());
+        assert!(!res.used_fallback);
+        assert_eq!(res.active_provider_id.as_deref(), Some("neptun"));
+
+        // Prefix fallback lookup when registered under versioned ID directly
+        let mut mgr2 = ProviderManager::with_clock(
+            ProviderManagerConfig {
+                mode: ProviderSelectionMode::Manual,
+                primary_id: "neptun".to_string(),
+                fallback_id: None,
+                freshness: FreshnessPolicy {
+                    max_source_age_sec: 300,
+                    max_cache_age_sec: 120,
+                },
+            },
+            fixed_clock(2026, 12, 28, 1, 15, 0),
+        );
+        mgr2.register(DynamicProvider::ok(
+            "neptun:v1",
+            "NEPTUN (neptun.in.ua)",
+            FRESH_PRIMARY_JSON,
+            NOW_DT,
+        ));
+        let res2 = mgr2.fetch(FetchOptions::default());
+        assert!(res2.has_data());
+        assert_eq!(res2.active_provider_id.as_deref(), Some("neptun"));
     }
 }

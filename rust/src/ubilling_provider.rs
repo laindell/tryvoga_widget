@@ -204,6 +204,7 @@ pub fn parse_ubilling_states_map(
                     } else {
                         None
                     },
+                    threat_category: None,
                     raw_name: Some(raw_name.clone()),
                 },
             );
@@ -229,6 +230,7 @@ pub fn parse_ubilling_states_map(
                 } else {
                     None
                 },
+                threat_category: None,
                 raw_name: Some(raw_name.clone()),
             },
         );
