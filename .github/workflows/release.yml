@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test --manifest-path rust/Cargo.toml
+
+      - name: Build release binary
+        run: cargo build --release --manifest-path rust/Cargo.toml
+
+      - name: Package portable ZIP and checksums
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          New-Item -ItemType Directory -Force -Path stage/TryvogaWidget/geodata | Out-Null
+
+          Copy-Item rust/target/release/tryvoga_widget.exe dist/tryvoga_widget.exe
+          Copy-Item rust/target/release/tryvoga_widget.exe stage/TryvogaWidget/tryvoga_widget.exe
+          Copy-Item rust/start_widget.bat stage/TryvogaWidget/
+          Copy-Item rust/run_widget.vbs stage/TryvogaWidget/
+          Copy-Item README.md stage/TryvogaWidget/
+          Copy-Item README.en.md stage/TryvogaWidget/
+
+          $geoFiles = @(
+            'oblasts.geojson',
+            'districts.geojson',
+            'hromadas.geojson',
+            'region_mapping.json',
+            'shelters.json',
+            'README.md'
+          )
+          foreach ($f in $geoFiles) {
+            Copy-Item "geodata/$f" "stage/TryvogaWidget/geodata/$f"
+          }
+
+          $zipName = "TryvogaWidget-$tag-windows-x64.zip"
+          Compress-Archive -Path stage/TryvogaWidget -DestinationPath "dist/$zipName" -Force
+
+          $zipHash = (Get-FileHash "dist/$zipName" -Algorithm SHA256).Hash.ToLower()
+          $exeHash = (Get-FileHash "dist/tryvoga_widget.exe" -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$zipHash  $zipName"
+            "$exeHash  tryvoga_widget.exe"
+          ) | Set-Content -Path dist/SHA256SUMS.txt -Encoding UTF8
+
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Віджет Тривога ${{ github.ref_name }}"
+          generate_release_notes: true
+          body: |
+            ## Віджет Тривога ${{ github.ref_name }} (UA)
+
+            Нативний віджет карти повітряних тривог України для панелі завдань Windows 11 (**Rust + Win32 + Direct2D + SQLite**).
+
+            - **Багаторівнева карта (LOD):** 27 областей, 136 районів і 1 469 територіальних громад (WGS84 / KATOTTG) + сусідні регіони, плавний градієнт «Поруч» (`~72%`) і підсвітка тривожних районів на загальному масштабі.
+            - **Провайдери даних:** **NEPTUN** (`/api/v1/alerts`, обов'язкова атрибуція), **Ubilling** (усі 6 варіантів `source`), **Alerts.in.ua API v2** (резерв на v1, шифрування токена через **Windows DPAPI**), автоматичний failover і «Тест з'єднання».
+            - **Повітряні цілі та Стрічка:** 11 категорій (`ThreatCategoryRegistry`), перемикані джерела повідомлень (адміністративний рівень, без сирени) та локальна історія у SQLite.
+            - **Шар укриттів України:** 4 466 перевірених точок строго в межах України (`118` OpenStreetMap + `4 348` КМДА `data.kyivcity.gov.ua`).
+            - **Інтерфейс:** 4 чисті секції налаштувань (`Загальні`, `Джерела`, `Карта`, `Сповіщення`), підтримка **TranslucentTB**, мови **UA / EN**, іконка трею з силуетом України та 48×48 значки сповіщень.
+
+            > **Портативний запуск:** розпакуйте `TryvogaWidget-${{ github.ref_name }}-windows-x64.zip` і запустіть `tryvoga_widget.exe` (папка `geodata/` поруч потрібна для районів, громад і укриттів).
+
+            ---
+
+            ## Tryvoga Widget ${{ github.ref_name }} (EN)
+
+            Lightweight native Windows 11 taskbar Air Raid Alert map widget for Ukraine (**Rust + Win32 + Direct2D + SQLite**).
+
+            - **Multi-level LOD map:** 27 oblasts, 136 districts, and 1,469 hromadas (WGS84 / KATOTTG) + neighboring regions, translucent Nearby gradient (`~72%`), and district-level overview highlighting.
+            - **Alert providers:** **NEPTUN** (`/api/v1/alerts`, mandatory attribution), **Ubilling** (all 6 `source` variants), **Alerts.in.ua API v2** (v1 fallback, **Windows DPAPI** token encryption), automatic failover, and live connection diagnostics.
+            - **Aerial threats & Event Feed:** 11 categories (`ThreatCategoryRegistry`), switchable admin-level feeds (never trigger siren), and local SQLite history.
+            - **Ukraine shelters layer:** 4,466 verified points strictly inside Ukraine (`118` OpenStreetMap + `4,348` KMDA `data.kyivcity.gov.ua`).
+            - **UI & integration:** 4 borderless Settings sections, **TranslucentTB** sync, **UA / EN** switching, custom Ukraine-silhouette tray icon, and 48×48 severity notification badges.
+
+            > **Portable run:** extract `TryvogaWidget-${{ github.ref_name }}-windows-x64.zip` and run `tryvoga_widget.exe` (keep the `geodata/` folder next to it for districts, hromadas, and shelters).
+          files: |
+            dist/TryvogaWidget-${{ github.ref_name }}-windows-x64.zip
+            dist/tryvoga_widget.exe
+            dist/SHA256SUMS.txt

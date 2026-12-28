@@ -106,7 +106,21 @@ fn build_var_file_info(lang: u16, codepage: u16) -> Vec<u8> {
     vfi
 }
 
+fn parse_pkg_version() -> (u16, u16, u16) {
+    let raw = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.4.9".to_string());
+    let mut parts = raw.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(1);
+    let minor = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
 fn build_version_info() -> Vec<u8> {
+    let (major, minor, patch) = parse_pkg_version();
+    let ver_ms = ((major as u32) << 16) | (minor as u32);
+    let ver_ls = (patch as u32) << 16;
+    let ver_str = format!("{major}.{minor}.{patch}.0");
+
     let mut b = Vec::new();
     push_u16(&mut b, 0); // wLength placeholder
     push_u16(&mut b, 52); // sizeof(VS_FIXEDFILEINFO)
@@ -117,10 +131,10 @@ fn build_version_info() -> Vec<u8> {
     // VS_FIXEDFILEINFO (52 bytes)
     push_u32(&mut b, 0xFEEF_04BD); // dwSignature
     push_u32(&mut b, 0x0001_0000); // dwStrucVersion
-    push_u32(&mut b, 0x0001_0000); // dwFileVersionMS (1.0)
-    push_u32(&mut b, 0x0000_0000); // dwFileVersionLS (0.0)
-    push_u32(&mut b, 0x0001_0000); // dwProductVersionMS (1.0)
-    push_u32(&mut b, 0x0000_0000); // dwProductVersionLS (0.0)
+    push_u32(&mut b, ver_ms); // dwFileVersionMS
+    push_u32(&mut b, ver_ls); // dwFileVersionLS
+    push_u32(&mut b, ver_ms); // dwProductVersionMS
+    push_u32(&mut b, ver_ls); // dwProductVersionLS
     push_u32(&mut b, 0x0000_003F); // dwFileFlagsMask
     push_u32(&mut b, 0x0000_0000); // dwFileFlags
     push_u32(&mut b, 0x0004_0004); // VOS_NT_WINDOWS32
@@ -133,12 +147,12 @@ fn build_version_info() -> Vec<u8> {
     let pairs = [
         ("CompanyName", "Kawoman"),
         ("FileDescription", "Віджет Тривога"),
-        ("FileVersion", "1.0.0.0"),
+        ("FileVersion", ver_str.as_str()),
         ("InternalName", "tryvoga_widget"),
         ("LegalCopyright", "Copyright © 2026 Kawoman"),
         ("OriginalFilename", "tryvoga_widget.exe"),
         ("ProductName", "Віджет Тривога"),
-        ("ProductVersion", "1.0.0.0"),
+        ("ProductVersion", ver_str.as_str()),
     ];
     b.extend_from_slice(&build_string_file_info("040904b0", &pairs));
     align4(&mut b);
@@ -335,6 +349,7 @@ fn build_coff_rsrc(tree: &BTreeMap<u16, BTreeMap<u16, (u16, Vec<u8>)>>) -> Vec<u
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/tryvoga.ico");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     let mut tree: BTreeMap<u16, BTreeMap<u16, (u16, Vec<u8>)>> = BTreeMap::new();
 
