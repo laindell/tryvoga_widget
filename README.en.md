@@ -41,7 +41,6 @@ Lightweight native Windows 11 taskbar Air Raid Alert map widget for Ukraine, wri
 - **Theme & TranslucentTB sync:** detects clear/blur/acrylic **TranslucentTB** states, light/dark Windows themes, and accent colors so the popup matches your taskbar automatically.
 - **Collapse to 1 line:** middle-click, tray menu, or Settings toggle reduces the widget to a single minimal status line.
 - **Custom tray icon:** 32×32 Ukraine silhouette tile with a top-right status dot (distinct from generic circular app icons).
-- **Screenshot-overlay safe:** fullscreen snipping tools and shell popups (`WS_EX_TOOLWINDOW` / `WS_EX_TRANSPARENT`) never hide the taskbar pill.
 
 ### Multi-Level Interactive Map (`65%`–`1600%`)
 - **Automatic Level of Detail (LOD):**

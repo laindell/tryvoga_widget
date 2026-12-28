@@ -1096,9 +1096,12 @@ mod tests {
     }
 
     fn load_test_index() -> Arc<NeptunAdminIndex> {
-        let p = Path::new("d:/tryvoga_widget/geodata/region_mapping.json");
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("geodata")
+            .join("region_mapping.json");
         if p.is_file() {
-            Arc::new(NeptunAdminIndex::load_from_region_mapping(p).expect("load mapping"))
+            Arc::new(NeptunAdminIndex::load_from_region_mapping(&p).expect("load mapping"))
         } else {
             Arc::new(NeptunAdminIndex::from_static_oblasts())
         }
@@ -1154,7 +1157,11 @@ mod tests {
         assert_eq!(resp.state_for_widget_id("zhytomyr"), TerritoryAlertState::PartialAlert);
         assert_eq!(resp.state_for_widget_id("dnipro"), TerritoryAlertState::PartialAlert);
         // Bucha district is Yellow (Warning)
-        if Path::new("d:/tryvoga_widget/geodata/region_mapping.json").is_file() {
+        let mp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("geodata")
+            .join("region_mapping.json");
+        if mp.is_file() {
             assert_eq!(resp.state_for_id("UA32080000000084076"), TerritoryAlertState::Warning);
         }
         assert!(resp.records.keys().all(|k| is_valid_katottg_id(k)));

@@ -917,7 +917,7 @@ mod tests {
         let missing = LocalJsonProvider::from_file(
             "missing",
             "Missing",
-            PathBuf::from("d:/tryvoga_widget/rust/data/does_not_exist.json"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data").join("does_not_exist.json"),
         );
         let em = missing.fetch_default().expect_err("expected io error");
         assert!(matches!(em, ProviderError::Io { .. }));

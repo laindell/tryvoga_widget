@@ -1241,12 +1241,16 @@ mod tests {
 
     #[test]
     fn test_v2_oblasts_districts_hromadas_and_levels_conversion() {
-        let mapping_path = Path::new("d:/tryvoga_widget/geodata/region_mapping.json");
+        let mapping_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("geodata")
+            .join("region_mapping.json");
         let uid_map = if mapping_path.is_file() {
-            Arc::new(AlertsInUaUidMap::load_from_region_mapping(mapping_path).expect("load mapping"))
+            Arc::new(AlertsInUaUidMap::load_from_region_mapping(&mapping_path).expect("load mapping"))
         } else {
             Arc::new(AlertsInUaUidMap::from_entries(
                 vec![
+                    (10, UidTarget { katottg: "UA18000000000041385".into(), level: AdminLevel::Oblast, widget_id: Some("zhytomyr".into()), oblast_id: "UA18000000000041385".into(), district_id: None }),
                     (14, UidTarget { katottg: "UA32000000000030281".into(), level: AdminLevel::Oblast, widget_id: Some("kyiv_oblast".into()), oblast_id: "UA32000000000030281".into(), district_id: None }),
                     (22, UidTarget { katottg: "UA63000000000041885".into(), level: AdminLevel::Oblast, widget_id: Some("kharkiv".into()), oblast_id: "UA63000000000041885".into(), district_id: None }),
                     (5, UidTarget { katottg: "UA56000000000066151".into(), level: AdminLevel::Oblast, widget_id: Some("rivne".into()), oblast_id: "UA56000000000066151".into(), district_id: None }),
