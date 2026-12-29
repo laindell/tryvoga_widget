@@ -1,6 +1,6 @@
 [package]
 name = "tryvoga_widget"
-version = "1.4.10"
+version = "1.4.11"
 edition = "2021"
 description = "Lightweight native Windows 11 taskbar Air Raid Alert widget (Win32 + Direct2D)"
 

@@ -106,7 +106,7 @@
 
 ## Запуск і збірка
 
-**Встановлення:** завантажте та запустіть `TryvogaWidget-Setup-v1.4.10.exe` зі сторінки [GitHub Releases](https://github.com/laindell/tryvoga_widget/releases/latest) (розпакує програму з `geodata/`, укриттями та створить ярлик).
+**Встановлення:** завантажте та запустіть `TryvogaWidget-Setup-v1.4.11.exe` зі сторінки [GitHub Releases](https://github.com/laindell/tryvoga_widget/releases/latest) (розпакує програму з `geodata/`, укриттями та створить ярлик).
 
 Запуск готового `.exe`:
 ```powershell
