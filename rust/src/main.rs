@@ -1745,7 +1745,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                 }
                 let hit = lay.hit_test(x, y, a.popup.active_tab, a.popup.settings_section, a.popup.show_zoom_reset());
                 if a.popup.token_editing
-                    && !matches!(hit, PopupHit::TokenInput | PopupHit::TokenPaste | PopupHit::TokenClear)
+                    && !matches!(hit, PopupHit::TokenInput | PopupHit::TokenPaste | PopupHit::TokenClear | PopupHit::TestConnection)
                 {
                     a.popup.token_editing = false;
                     render_popup(a);
@@ -1858,7 +1858,19 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                         apply_action_menu(a, MENU_TOKEN_CLEAR);
                         ClickOut::None
                     }
-                    PopupHit::TestConnection => { trigger_probe(a); ClickOut::None }
+                    PopupHit::TestConnection => {
+                        if a.popup.token_editing && !a.popup.token_draft.is_empty() {
+                            commit_token_draft(a);
+                            render_all(a);
+                        } else if a.popup.token_editing {
+                            a.popup.token_editing = false;
+                            render_popup(a);
+                            trigger_probe(a);
+                        } else {
+                            trigger_probe(a);
+                        }
+                        ClickOut::None
+                    }
                     PopupHit::ThreatSourceCombo => {
                         open_popup_dropdown(a, PopupDropdownKind::ThreatSource, lay.threat_source_combo);
                         ClickOut::None

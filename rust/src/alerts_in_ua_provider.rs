@@ -541,6 +541,19 @@ fn parse_uid_value(val: &Value) -> Option<u32> {
     None
 }
 
+fn parse_level_str(s: &str) -> Result<TerritoryAlertState, ProviderError> {
+    match s.trim().to_lowercase().as_str() {
+        "red" | "r" | "a" | "alert" | "active" => Ok(TerritoryAlertState::Alert),
+        "yellow" | "y" | "warning" => Ok(TerritoryAlertState::Warning),
+        "partial" | "p" | "partial_alert" => Ok(TerritoryAlertState::PartialAlert),
+        "clear" | "n" | "none" | "calm" => Ok(TerritoryAlertState::Clear),
+        "no_data" | "nodata" | "unknown" => Ok(TerritoryAlertState::NoData),
+        other => Err(ProviderError::InvalidFormat {
+            reason: format!("unknown alerts.in.ua v2 level '{other}'"),
+        }),
+    }
+}
+
 fn parse_v2_threat_state(obj: &serde_json::Map<String, Value>) -> Result<TerritoryAlertState, ProviderError> {
     let level_val = obj
         .get("level")
@@ -548,26 +561,40 @@ fn parse_v2_threat_state(obj: &serde_json::Map<String, Value>) -> Result<Territo
         .or_else(|| obj.get("state"));
     match level_val {
         Some(Value::Null) => return Ok(TerritoryAlertState::NoData),
-        Some(Value::String(s)) => {
-            match s.trim().to_lowercase().as_str() {
-                "red" | "r" | "a" | "alert" | "active" => return Ok(TerritoryAlertState::Alert),
-                "yellow" | "y" | "warning" => return Ok(TerritoryAlertState::Warning),
-                "partial" | "p" | "partial_alert" => return Ok(TerritoryAlertState::PartialAlert),
-                "clear" | "n" | "none" | "calm" => return Ok(TerritoryAlertState::Clear),
-                "no_data" | "nodata" | "unknown" => return Ok(TerritoryAlertState::NoData),
-                other => {
-                    return Err(ProviderError::InvalidFormat {
-                        reason: format!("unknown alerts.in.ua v2 level '{other}'"),
-                    });
-                }
-            }
-        }
+        Some(Value::String(s)) => return parse_level_str(s),
         Some(_) => {
             return Err(ProviderError::InvalidFormat {
                 reason: "alerts.in.ua v2 'level' must be string or null".to_string(),
             });
         }
         None => {}
+    }
+
+    if let Some(al_val) = obj.get("al") {
+        match al_val {
+            Value::Null => return Ok(TerritoryAlertState::NoData),
+            Value::Number(n) => {
+                return match n.as_u64() {
+                    Some(0) => Ok(TerritoryAlertState::Alert),
+                    Some(1) => Ok(TerritoryAlertState::Warning),
+                    Some(2) => Ok(TerritoryAlertState::PartialAlert),
+                    other => Err(ProviderError::InvalidFormat {
+                        reason: format!("unknown alerts.in.ua v2 compact 'al' code '{other:?}'"),
+                    }),
+                };
+            }
+            Value::String(s) => return parse_level_str(s),
+            _ => {
+                return Err(ProviderError::InvalidFormat {
+                    reason: "alerts.in.ua v2 'al' must be integer, string, or null".to_string(),
+                });
+            }
+        }
+    }
+
+    // Compact v2 alerts omit `al` when active level is red (matching live /v1 where `at: 1`/`2` carry `"alert_level": "red"`).
+    if obj.contains_key("luid") {
+        return Ok(TerritoryAlertState::Alert);
     }
 
     // Fallback: infer severity from alert_type when explicit `level` is absent
@@ -581,6 +608,54 @@ fn parse_v2_threat_state(obj: &serde_json::Map<String, Value>) -> Result<Territo
         "chemical" | "nuclear" | "air_raid" | "" => Ok(TerritoryAlertState::Alert),
         _ => Ok(TerritoryAlertState::Alert),
     }
+}
+
+fn parse_alert_timestamp(obj: &serde_json::Map<String, Value>) -> Result<Option<String>, ProviderError> {
+    if let Some(raw) = obj
+        .get("started_at")
+        .or_else(|| obj.get("changed_at"))
+        .or_else(|| obj.get("updated_at"))
+    {
+        return validate_optional_timestamp(Some(raw), "started_at");
+    }
+    let epoch = obj
+        .get("s")
+        .or_else(|| obj.get("u"))
+        .and_then(|v| v.as_i64());
+    if let Some(ts) = epoch {
+        let dt = SimpleDateTime::from_epoch_seconds(ts);
+        return Ok(Some(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+        )));
+    }
+    Ok(None)
+}
+
+fn parse_alert_type(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    if let Some(s) = obj
+        .get("alert_type")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s);
+    }
+    if let Some(code) = obj.get("at").and_then(|v| v.as_u64()) {
+        let mapped = match code {
+            0 => "air_raid",
+            1 => "artillery_shelling",
+            2 => "urban_fights",
+            3 => "chemical",
+            4 => "nuclear",
+            _ => return None,
+        };
+        return Some(mapped.to_string());
+    }
+    if obj.contains_key("luid") {
+        return Some("air_raid".to_string());
+    }
+    None
 }
 
 fn state_priority(s: TerritoryAlertState) -> u8 {
@@ -658,12 +733,7 @@ fn parse_alerts_array(
             reason: format!("alerts[{idx}] must be an object"),
         })?;
         let state = parse_v2_threat_state(obj)?;
-        let changed_at = validate_optional_timestamp(
-            obj.get("started_at")
-                .or_else(|| obj.get("changed_at"))
-                .or_else(|| obj.get("updated_at")),
-            "started_at",
-        )?;
+        let changed_at = parse_alert_timestamp(obj)?;
 fn extract_threat_category_from_alert_obj(
     obj: &serde_json::Map<String, Value>,
 ) -> Option<ThreatCategoryId> {
@@ -700,21 +770,51 @@ fn extract_threat_category_from_alert_obj(
     None
 }
 
-        let alert_type = obj
-            .get("alert_type")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let alert_type = parse_alert_type(obj);
         let threat_category = extract_threat_category_from_alert_obj(obj);
         let title = obj
             .get("location_title")
+            .or_else(|| obj.get("n"))
             .or_else(|| obj.get("location_oblast"))
+            .or_else(|| obj.get("lo"))
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let uid_opt = obj.get("location_uid").and_then(parse_uid_value);
-        let target_opt = uid_opt.and_then(|uid| uid_map.by_uid(uid));
+        let loc_type = obj
+            .get("location_type")
+            .or_else(|| obj.get("t"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_lowercase());
+        let is_city = matches!(loc_type.as_deref(), Some("city") | Some("c"));
+        let allow_oblast_name_fallback = matches!(loc_type.as_deref(), None | Some("o") | Some("oblast"));
+
+        let uid_opt = obj
+            .get("location_uid")
+            .or_else(|| obj.get("luid"))
+            .and_then(parse_uid_value);
+        let target_opt = uid_opt
+            .and_then(|uid| uid_map.by_uid(uid))
+            .or_else(|| {
+                obj.get("lhuid")
+                    .and_then(parse_uid_value)
+                    .and_then(|uid| uid_map.by_uid(uid))
+            })
+            .or_else(|| {
+                if is_city {
+                    obj.get("location_oblast_uid")
+                        .and_then(parse_uid_value)
+                        .and_then(|uid| uid_map.by_uid(uid))
+                        .filter(|t| matches!(t.level, AdminLevel::Hromada | AdminLevel::District))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                obj.get("lruid")
+                    .and_then(parse_uid_value)
+                    .and_then(|uid| uid_map.by_uid(uid))
+            });
 
         let (katottg, level, widget_id, oblast_id, district_id) = if let Some(t) = target_opt {
             (
@@ -724,13 +824,22 @@ fn extract_threat_category_from_alert_obj(
                 Some(t.oblast_id.clone()),
                 t.district_id.clone(),
             )
-        } else if let Some(wid) = title.as_deref().and_then(normalize_region_name) {
-            let kat = OBLAST_UIDS
-                .iter()
-                .find(|&&(_, w, _)| w == wid)
-                .map(|&(_, _, k)| k.to_string())
-                .unwrap_or_else(|| wid.to_string());
-            (kat.clone(), AdminLevel::Oblast, Some(wid.to_string()), Some(kat), None)
+        } else if allow_oblast_name_fallback {
+            if let Some(wid) = title.as_deref().and_then(normalize_region_name) {
+                let kat = OBLAST_UIDS
+                    .iter()
+                    .find(|&&(_, w, _)| w == wid)
+                    .map(|&(_, _, k)| k.to_string())
+                    .unwrap_or_else(|| wid.to_string());
+                (kat.clone(), AdminLevel::Oblast, Some(wid.to_string()), Some(kat), None)
+            } else {
+                let key = uid_opt
+                    .map(|u| format!("uid:{u}"))
+                    .or(title.clone())
+                    .unwrap_or_else(|| format!("alerts[{idx}]"));
+                unmapped_keys.push(key);
+                continue;
+            }
         } else {
             let key = uid_opt
                 .map(|u| format!("uid:{u}"))
@@ -1158,13 +1267,19 @@ impl AlertProvider for AlertsInUaProvider {
                 last_modified,
                 latency_ms,
             }) => {
-                let resp = parse_alerts_in_ua_v2_payload(
+                let resp = match parse_alerts_in_ua_v2_payload(
                     &body,
                     &self.uid_map,
                     self.source_info(),
                     latency_ms,
                     options,
-                )?;
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        log_warn(&format!("alerts.in.ua parse failed: {err}"));
+                        return Err(err);
+                    }
+                };
                 let mut cache = self.cache.lock().map_err(|_| ProviderError::Network {
                     message: "cache lock poisoned".to_string(),
                 })?;
@@ -1454,5 +1569,114 @@ mod tests {
         let r = p.fetch_default().expect("fallback v2 -> v1");
         assert_eq!(r.state_for_widget_id("kharkiv"), TerritoryAlertState::Alert);
         assert_eq!(tr.calls(), 2);
+    }
+
+    #[test]
+    fn test_v2_live_compact_payload_with_slash_timestamp_and_city_lhuid() {
+        let mapping_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("geodata")
+            .join("region_mapping.json");
+        let uid_map = Arc::new(
+            AlertsInUaUidMap::load_from_region_mapping(&mapping_path).expect("load mapping"),
+        );
+
+        let payload = r#"{
+            "meta": {"last_updated_at": "2026/12/29 20:52:55 +0000", "type": "compact"},
+            "alerts": [
+                {"u":1793589631,"s":1649090739,"i":8757,"n":"Луганська","t":"o","src":0,"luid":16},
+                {"u":1798574631,"s":1798528703,"al":1,"i":355542,"n":"Чернігівський","t":"r","src":4,"luid":140,"lo":"Чернігівська"},
+                {"u":1716197499,"s":1716197497,"at":1,"i":76016,"n":"Вовчанська","t":"h","src":0,"lo":"Харківська","lr":"Чугуївський","lruid":122,"luid":1313},
+                {"u":1790800653,"s":1789639569,"al":1,"i":262473,"n":"Покровська","t":"h","src":4,"lo":"Дніпропетровська","lr":"Нікопольський","lruid":47,"luid":353},
+                {"u":1793687929,"s":1793687925,"at":1,"i":317032,"n":"м. Марганець","t":"c","src":4,"lo":"Дніпропетровська","lr":"Нікопольський","lruid":47,"lhuid":349,"luid":5349}
+            ]
+        }"#;
+
+        let resp = parse_alerts_in_ua_v2_payload(
+            payload,
+            &uid_map,
+            AlertsInUaProvider::new("tok").source_info(),
+            42,
+            FetchOptions::default(),
+        )
+        .expect("parse live compact v2 payload");
+
+        assert_eq!(
+            resp.timing.source_updated_at.as_deref(),
+            Some("2026/12/29 20:52:55 +0000")
+        );
+        assert!(
+            resp.unmapped_keys.is_empty(),
+            "unexpected unmapped keys: {:?}",
+            resp.unmapped_keys
+        );
+
+        // Oblast red + Unix epoch s -> ISO UTC timestamp
+        let luhansk = resp.record_for_widget_id("luhansk").unwrap();
+        assert_eq!(luhansk.state, TerritoryAlertState::Alert);
+        assert_eq!(luhansk.alert_type.as_deref(), Some("air_raid"));
+        assert_eq!(luhansk.changed_at.as_deref(), Some("2022-04-04T16:45:39Z"));
+
+        // Yellow raion (al: 1) promotes Clear oblast Chernihiv to Warning
+        assert_eq!(resp.state_for_id("UA74100000000047140"), TerritoryAlertState::Warning);
+        assert_eq!(resp.state_for_widget_id("chernihiv"), TerritoryAlertState::Warning);
+
+        // Red hromada (at: 1, no al -> red) promotes Kharkiv oblast to PartialAlert
+        let vovchansk = resp.records.get("UA63140010000049419").unwrap();
+        assert_eq!(vovchansk.state, TerritoryAlertState::Alert);
+        assert_eq!(vovchansk.alert_type.as_deref(), Some("artillery_shelling"));
+        assert_eq!(resp.state_for_widget_id("kharkiv"), TerritoryAlertState::PartialAlert);
+
+        // Yellow hromada (luid: 353, al: 1) is Warning
+        assert_eq!(resp.state_for_id("UA12080110000055958"), TerritoryAlertState::Warning);
+
+        // City Marhanets (luid: 5349, t: "c", lhuid: 349, at: 1) maps to hromada 349 as Alert
+        // and promotes Nikopolskyi district + Dnipropetrovsk oblast to PartialAlert
+        let marhanets = resp.records.get("UA12080010000029838").unwrap();
+        assert_eq!(marhanets.state, TerritoryAlertState::Alert);
+        assert_eq!(marhanets.alert_type.as_deref(), Some("artillery_shelling"));
+        assert_eq!(resp.state_for_id("UA12080000000023578"), TerritoryAlertState::PartialAlert);
+        assert_eq!(resp.state_for_widget_id("dnipro"), TerritoryAlertState::PartialAlert);
+    }
+
+    #[test]
+    fn test_v1_full_payload_with_slash_meta_and_millis_timestamp() {
+        let mapping_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("geodata")
+            .join("region_mapping.json");
+        let uid_map = Arc::new(
+            AlertsInUaUidMap::load_from_region_mapping(&mapping_path).expect("load mapping"),
+        );
+
+        let payload = r#"{
+            "meta": {"last_updated_at": "2026/12/29 20:52:55 +0000", "type": "full"},
+            "alerts": [
+                {"id":257385,"location_title":"Червоногригорівська територіальна громада","location_type":"hromada","started_at":"2026-09-07T07:26:02.439Z","finished_at":null,"updated_at":"2026-09-07T07:26:08.649Z","alert_type":"artillery_shelling","location_oblast":"Дніпропетровська область","location_uid":"356","alert_level":"red","location_raion":"Нікопольський район","location_oblast_uid":356},
+                {"id":317032,"location_title":"м. Марганець","location_type":"city","started_at":"2026-11-03T06:38:45.581Z","finished_at":null,"updated_at":"2026-11-03T06:38:49.040Z","alert_type":"artillery_shelling","location_oblast":"Дніпропетровська область","location_uid":"5349","alert_level":"red","location_raion":"Нікопольський район","location_oblast_uid":349}
+            ]
+        }"#;
+
+        let resp = parse_alerts_in_ua_v2_payload(
+            payload,
+            &uid_map,
+            AlertsInUaProvider::new("tok").source_info(),
+            50,
+            FetchOptions::default(),
+        )
+        .expect("parse live full v1 payload");
+
+        assert_eq!(
+            resp.timing.source_updated_at.as_deref(),
+            Some("2026/12/29 20:52:55 +0000")
+        );
+        assert!(
+            resp.unmapped_keys.is_empty(),
+            "unexpected unmapped keys: {:?}",
+            resp.unmapped_keys
+        );
+        assert_eq!(resp.state_for_id("UA12080150000061416"), TerritoryAlertState::Alert);
+        assert_eq!(resp.state_for_id("UA12080010000029838"), TerritoryAlertState::Alert);
+        assert_eq!(resp.state_for_widget_id("dnipro"), TerritoryAlertState::PartialAlert);
     }
 }

@@ -120,7 +120,14 @@ pub fn parse_iso_to_local(raw: &str, local_utc_offset_sec: i64) -> Option<Simple
     if s.len() <= 19 {
         return Some(dt);
     }
-    let tail = &s[19..];
+    let mut tail = s[19..].trim_start();
+    if let Some(rest) = tail.strip_prefix('.') {
+        let digits_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        tail = rest[digits_end..].trim_start();
+    }
+    if tail.is_empty() {
+        return Some(dt);
+    }
     if tail.starts_with('Z') || tail.starts_with('z') {
         return Some(SimpleDateTime::from_epoch_seconds(
             dt.to_epoch_seconds() + local_utc_offset_sec,
@@ -152,7 +159,11 @@ pub fn parse_changed_timestamp(raw: &str) -> Option<SimpleDateTime> {
         return None;
     }
     let b = s.as_bytes();
-    let sep_ok = (b[4] == b'-') && (b[7] == b'-') && (b[10] == b' ' || b[10] == b'T') && (b[13] == b':') && (b[16] == b':');
+    let sep_ok = (b[4] == b'-' || b[4] == b'/')
+        && (b[7] == b'-' || b[7] == b'/')
+        && (b[10] == b' ' || b[10] == b'T')
+        && (b[13] == b':')
+        && (b[16] == b':');
     if !sep_ok {
         return None;
     }
@@ -176,7 +187,11 @@ pub fn format_duration_lang(raw_changed: &str, now: Option<SimpleDateTime>, en: 
     let Some(dt) = parse_changed_timestamp(raw_changed) else {
         return String::new();
     };
-    let is_utc = raw_changed.trim().ends_with('Z');
+    let trimmed = raw_changed.trim();
+    let is_utc = trimmed.ends_with('Z')
+        || trimmed.ends_with('z')
+        || trimmed.ends_with("+0000")
+        || trimmed.ends_with("+00:00");
     let ref_dt = now.unwrap_or_else(|| {
         if is_utc {
             SimpleDateTime::now_utc()
@@ -817,5 +832,48 @@ pub fn detect_geolocation() -> GeoResult {
         city: String::new(),
         in_ukraine: false,
         error: Some("Не вдалося визначити геолокацію".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_slash_and_millis_timestamps() {
+        let dt_slash = parse_changed_timestamp("2026/12/29 20:52:55 +0000")
+            .expect("should parse slash timestamp");
+        assert_eq!(dt_slash.year, 2026);
+        assert_eq!(dt_slash.month, 12);
+        assert_eq!(dt_slash.day, 29);
+        assert_eq!(dt_slash.hour, 20);
+        assert_eq!(dt_slash.minute, 52);
+        assert_eq!(dt_slash.second, 55);
+
+        let local_slash = parse_iso_to_local("2026/12/29 20:52:55 +0000", 7200)
+            .expect("should convert slash UTC timestamp to local");
+        assert_eq!(local_slash.hour, 22);
+        assert_eq!(local_slash.minute, 52);
+        assert_eq!(local_slash.second, 55);
+
+        let local_millis = parse_iso_to_local("2024-05-20T09:31:37.000Z", 10800)
+            .expect("should convert fractional-second Z timestamp to local");
+        assert_eq!(local_millis.year, 2024);
+        assert_eq!(local_millis.month, 5);
+        assert_eq!(local_millis.day, 20);
+        assert_eq!(local_millis.hour, 12);
+        assert_eq!(local_millis.minute, 31);
+        assert_eq!(local_millis.second, 37);
+
+        let now_utc = SimpleDateTime {
+            year: 2026,
+            month: 12,
+            day: 29,
+            hour: 21,
+            minute: 0,
+            second: 0,
+        };
+        let dur = format_duration_lang("2026/12/29 20:52:55 +0000", Some(now_utc), true);
+        assert_eq!(dur, "7m");
     }
 }
