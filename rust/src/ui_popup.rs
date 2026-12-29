@@ -825,6 +825,9 @@ impl PopupState {
         self.surface.release();
         self.wash_key = None;
         self.wash_bgra = None;
+        self.active_tab = PopupTab::Map;
+        self.settings_section = SettingsSection::General;
+        self.feed_scroll = 0;
         self.dropdown = None;
         self.token_editing = false;
         self.token_draft.clear();
@@ -2895,5 +2898,34 @@ mod tests {
         dd.scroll = 5;
         assert_eq!(dd.hit_test_item(pr.left + 12.0, pr.top + PopupDropdown::PAD_Y + row_h * 0.5, win.right, win.bottom), Some(5));
         assert!(!dd.contains_point(win.right - 2.0, 2.0, win.right, win.bottom));
+    }
+
+    #[test]
+    fn test_popup_close_resets_tab_to_map() {
+        let mut st = PopupState::new();
+
+        // Closing from Settings / Sources resets to Map / General
+        st.toggle_tab(PopupTab::Settings);
+        st.set_settings_section(SettingsSection::Sources);
+        st.feed_scroll = 3;
+        st.release_heavy_buffers();
+        assert_eq!(st.active_tab, PopupTab::Map);
+        assert_eq!(st.settings_section, SettingsSection::General);
+        assert_eq!(st.feed_scroll, 0);
+
+        // Closing from Feed with scroll resets to Map with scroll 0
+        st.toggle_tab(PopupTab::Feed);
+        st.feed_scroll = 5;
+        st.release_heavy_buffers();
+        assert_eq!(st.active_tab, PopupTab::Map);
+        assert_eq!(st.settings_section, SettingsSection::General);
+        assert_eq!(st.feed_scroll, 0);
+
+        // Closing from Legend resets to Map
+        st.toggle_tab(PopupTab::Legend);
+        st.release_heavy_buffers();
+        assert_eq!(st.active_tab, PopupTab::Map);
+        assert_eq!(st.settings_section, SettingsSection::General);
+        assert_eq!(st.feed_scroll, 0);
     }
 }
