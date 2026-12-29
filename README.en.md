@@ -105,7 +105,7 @@ Lightweight native Windows 11 taskbar Air Raid Alert map widget for Ukraine, wri
 
 ## Build & Run
 
-**Installation:** download and run `TryvogaWidget-Setup-v1.4.9.exe` from [GitHub Releases](https://github.com/laindell/tryvoga_widget/releases/latest) (unpacks the app with `geodata/`, shelters, and shortcuts).
+**Installation:** download and run `TryvogaWidget-Setup-v1.4.10.exe` from [GitHub Releases](https://github.com/laindell/tryvoga_widget/releases/latest) (unpacks the app with `geodata/`, shelters, and shortcuts).
 
 Launch the built executable:
 ```powershell
