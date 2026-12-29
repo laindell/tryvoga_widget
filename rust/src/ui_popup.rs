@@ -36,6 +36,7 @@ use crate::taskbar::LogRect;
 use crate::theme_sync::{resolve_popup_surface, PopupSurface, Rgba, TaskbarAppearance};
 use crate::threat_categories::{ThreatCategoryId, ThreatCategoryRegistry};
 use crate::ubilling_provider::UbillingSource;
+use crate::updater::{UpdateStatus, CURRENT_VERSION};
 use crate::wash::{generate_wash_bgra_with_nearby, wash_grid_size};
 
 pub const POPUP_WIDTH: i32 = 690;
@@ -131,6 +132,8 @@ pub enum PopupHit {
     ChkSound,
     ChkCollapse,
     ChkAutostart,
+    ChkAutoUpdate,
+    UpdateAction,
     ChkCompact,
     LangUk,
     LangEn,
@@ -296,6 +299,9 @@ pub struct PopupLayout {
     pub chk_info_feed: D2D_RECT_F,
     pub chk_collapse: D2D_RECT_F,
     pub chk_autostart: D2D_RECT_F,
+    pub chk_auto_update: D2D_RECT_F,
+    pub update_status_lbl: D2D_RECT_F,
+    pub update_btn: D2D_RECT_F,
     pub chk_notify_alert: D2D_RECT_F,
     pub chk_notify_status: D2D_RECT_F,
     pub chk_notify_error: D2D_RECT_F,
@@ -411,11 +417,22 @@ impl PopupLayout {
         let nudge_l = rectf(offset_lbl.left - 24.0, ga_y2, 24.0, bh);
         let chk_collapse = rectf(cx, ga_y2, (nudge_l.left - 44.0 - cx).max(160.0), bh);
 
-        let card_gen_system = rectf(sx, card_gen_appearance.bottom + card_gap, sw, card_h_rows(1));
+        let card_gen_system = rectf(sx, card_gen_appearance.bottom + card_gap, sw, card_h_rows(2));
         let gs_y1 = card_gen_system.top + cp_top + ch_h + ch_gap;
         let quit_w = if compact { 116.0 } else { 136.0 };
         let quit_btn = rectf(cx + cw - quit_w, gs_y1, quit_w, bh);
         let chk_autostart = rectf(cx, gs_y1, (quit_btn.left - 12.0 - cx).max(160.0), bh);
+
+        let gs_y2 = gs_y1 + bh + rgap;
+        let update_btn = rectf(cx + cw - quit_w, gs_y2, quit_w, bh);
+        let auto_upd_w = if compact { 164.0 } else { 190.0 };
+        let chk_auto_update = rectf(cx, gs_y2, auto_upd_w, bh);
+        let update_status_lbl = rectf(
+            chk_auto_update.right + 6.0,
+            gs_y2,
+            (update_btn.left - 8.0 - (chk_auto_update.right + 6.0)).max(60.0),
+            bh,
+        );
 
         // --- Section 2: Sources ---
         let card_src_provider = rectf(sx, cy0, sw, card_h_rows(2));
@@ -556,6 +573,9 @@ impl PopupLayout {
             chk_info_feed,
             chk_collapse,
             chk_autostart,
+            chk_auto_update,
+            update_status_lbl,
+            update_btn,
             chk_notify_alert,
             chk_notify_status,
             chk_notify_error,
@@ -642,6 +662,8 @@ impl PopupLayout {
                         if contains(self.nudge_r, x, y) { return PopupHit::NudgeRight; }
                         if contains(self.chk_autostart, x, y) { return PopupHit::ChkAutostart; }
                         if contains(self.quit_btn, x, y) { return PopupHit::Quit; }
+                        if contains(self.chk_auto_update, x, y) { return PopupHit::ChkAutoUpdate; }
+                        if contains(self.update_btn, x, y) { return PopupHit::UpdateAction; }
                     }
                     SettingsSection::Sources => {
                         if contains(self.source_combo, x, y) { return PopupHit::SourceCombo; }
@@ -994,6 +1016,7 @@ impl PopupState {
         feed: &EventFeed,
         probe_results: &[ProviderProbeStatus],
         probe_busy: bool,
+        update_status: &UpdateStatus,
     ) {
         let lay = PopupLayout::compute(cfg.compact_mode, screen_log.w, screen_log.h, self.show_zoom_reset());
         let px = mon_origin_phys.0 + (pop_log.x as f32 * dpr).round() as i32;
@@ -1212,7 +1235,7 @@ impl PopupState {
             }
             PopupTab::Settings => {
                 self.render_settings_tab(
-                    d2d, &lay, &surf, light, en, title_col, sub_col, upd_col, ico_col, green_col, reg_name, cfg, chosen_src, probe_results, probe_busy,
+                    d2d, &lay, &surf, light, en, title_col, sub_col, upd_col, ico_col, green_col, reg_name, cfg, chosen_src, probe_results, probe_busy, update_status,
                 );
             }
         }
@@ -1314,6 +1337,20 @@ impl PopupState {
             ico_col,
             1.45,
         );
+        if matches!(
+            update_status,
+            UpdateStatus::Available(_) | UpdateStatus::DeferredForAlert(_)
+        ) {
+            unsafe {
+                let badge = D2D1_ELLIPSE {
+                    point: pt(lay.settings_btn.right - 4.5, lay.settings_btn.top + 4.5),
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                };
+                let br = d2d.brush(green_col);
+                d2d.dc_rt.FillEllipse(&badge, &br);
+            }
+        }
 
         // Hover tooltip over map (suppressed while dropdown menu is open)
         if self.dropdown.is_none()
@@ -1887,6 +1924,7 @@ impl PopupState {
         chosen_src: UbillingSource,
         probe_results: &[ProviderProbeStatus],
         probe_busy: bool,
+        update_status: &UpdateStatus,
     ) {
         let tf_btn = d2d.make_text_format("Segoe UI", if lay.compact { 9.5 } else { 10.5 }, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         let tf_tab = d2d.make_text_format("Segoe UI", if lay.compact { 10.0 } else { 11.0 }, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -2178,6 +2216,104 @@ impl PopupState {
                 d2d.fill_rr(lay.quit_btn, 6.0, q_bg);
                 d2d.stroke_rr(lay.quit_btn, 6.0, q_bd, 1.0);
                 d2d.draw_text(if en { "Quit widget" } else { "Вийти з програми" }, &tf_btn, lay.quit_btn, q_fg);
+
+                draw_chk(
+                    lay.chk_auto_update,
+                    if en { "Auto-update in background" } else { "Автооновлення у фоні" },
+                    cfg.auto_update,
+                    self.hover_hit == PopupHit::ChkAutoUpdate,
+                );
+                let (upd_txt, upd_status_col) = match update_status {
+                    UpdateStatus::Idle => (format!("v{CURRENT_VERSION}"), upd_col),
+                    UpdateStatus::Checking => (
+                        if en { "Checking…" } else { "Перевірка…" }.to_string(),
+                        sub_col,
+                    ),
+                    UpdateStatus::UpToDate => (
+                        if en {
+                            format!("v{CURRENT_VERSION} · latest")
+                        } else {
+                            format!("v{CURRENT_VERSION} · ок")
+                        },
+                        green_col,
+                    ),
+                    UpdateStatus::Available(r) => (
+                        if en {
+                            format!("v{} available", r.version)
+                        } else {
+                            format!("Доступна v{}", r.version)
+                        },
+                        green_col,
+                    ),
+                    UpdateStatus::DeferredForAlert(r) => (
+                        if en {
+                            format!("v{} after alert", r.version)
+                        } else {
+                            format!("v{} після відбою", r.version)
+                        },
+                        if light { Rgba::hex(0x8a5a00, 1.0) } else { Rgba::hex(0xd4a72c, 1.0) },
+                    ),
+                    UpdateStatus::Downloading { version } => (
+                        if en {
+                            format!("Downloading v{version}…")
+                        } else {
+                            format!("Завантаження v{version}…")
+                        },
+                        sub_col,
+                    ),
+                    UpdateStatus::Installing { version } => (
+                        if en {
+                            format!("Updating v{version}…")
+                        } else {
+                            format!("Оновлення v{version}…")
+                        },
+                        green_col,
+                    ),
+                    UpdateStatus::Error(_) => (
+                        if en { "Update error" } else { "Помилка оновлення" }.to_string(),
+                        if light { Rgba::hex(0xc42b1c, 1.0) } else { Rgba::hex(0xff7b72, 1.0) },
+                    ),
+                };
+                d2d.draw_text(&upd_txt, &tf_lbl_r, lay.update_status_lbl, upd_status_col);
+
+                let u_hov = self.hover_hit == PopupHit::UpdateAction;
+                match update_status {
+                    UpdateStatus::Available(r) | UpdateStatus::DeferredForAlert(r) => {
+                        let u_bg = if u_hov {
+                            if light { Rgba::hex(0x0f5f29, 1.0) } else { Rgba::u8(42, 122, 82, 240) }
+                        } else if light {
+                            Rgba::hex(0x137333, 1.0)
+                        } else {
+                            Rgba::u8(33, 96, 66, 236)
+                        };
+                        d2d.fill_rr(lay.update_btn, 6.0, u_bg);
+                        d2d.stroke_rr(lay.update_btn, 6.0, green_col, 1.0);
+                        let lbl = if en {
+                            format!("Update v{}", r.version)
+                        } else {
+                            format!("Оновити v{}", r.version)
+                        };
+                        d2d.draw_text(&lbl, &tf_btn, lay.update_btn, Rgba::hex(0xffffff, 1.0));
+                    }
+                    UpdateStatus::Checking
+                    | UpdateStatus::Downloading { .. }
+                    | UpdateStatus::Installing { .. } => {
+                        draw_btn(
+                            lay.update_btn,
+                            if en { "Updating…" } else { "Оновлення…" },
+                            true,
+                            u_hov,
+                        );
+                    }
+                    _ => {
+                        draw_btn(
+                            lay.update_btn,
+                            if en { "Check update" } else { "Перевірити" },
+                            false,
+                            u_hov,
+                        );
+                    }
+                }
             }
             SettingsSection::Sources => {
                 // Card 1: Alert provider
@@ -2764,7 +2900,14 @@ mod tests {
         assert!(!overlaps(lay.chk_collapse, lay.nudge_l));
         assert!(inside(lay.card_gen_system, lay.chk_autostart));
         assert!(inside(lay.card_gen_system, lay.quit_btn));
+        assert!(inside(lay.card_gen_system, lay.chk_auto_update));
+        assert!(inside(lay.card_gen_system, lay.update_status_lbl));
+        assert!(inside(lay.card_gen_system, lay.update_btn));
         assert!(!overlaps(lay.chk_autostart, lay.quit_btn));
+        assert!(!overlaps(lay.chk_auto_update, lay.update_status_lbl));
+        assert!(!overlaps(lay.update_status_lbl, lay.update_btn));
+        assert!(!overlaps(lay.chk_autostart, lay.chk_auto_update));
+        assert!(!overlaps(lay.quit_btn, lay.update_btn));
 
         // Sources cards
         for c in [lay.card_src_provider, lay.card_src_token, lay.card_src_threats] {
@@ -2854,6 +2997,18 @@ mod tests {
         assert_eq!(
             lay.hit_test(lay.chk_sound.left + 8.0, lay.chk_sound.top + 10.0, PopupTab::Settings, SettingsSection::Notifications, false),
             PopupHit::ChkSound
+        );
+        assert_eq!(
+            lay.hit_test(lay.chk_auto_update.left + 8.0, lay.chk_auto_update.top + 10.0, PopupTab::Settings, SettingsSection::General, false),
+            PopupHit::ChkAutoUpdate
+        );
+        assert_eq!(
+            lay.hit_test(lay.update_btn.left + 8.0, lay.update_btn.top + 10.0, PopupTab::Settings, SettingsSection::General, false),
+            PopupHit::UpdateAction
+        );
+        assert_ne!(
+            lay.hit_test(lay.update_btn.left + 8.0, lay.update_btn.top + 10.0, PopupTab::Settings, SettingsSection::Sources, false),
+            PopupHit::UpdateAction
         );
     }
 

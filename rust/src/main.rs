@@ -20,6 +20,7 @@ mod threat_feed;
 mod ubilling_provider;
 mod ui_pill;
 mod ui_popup;
+mod updater;
 mod wash;
 
 use std::cell::RefCell;
@@ -84,17 +85,20 @@ use ui_popup::{
     DropdownItem, PopupDropdown, PopupDropdownKind, PopupHit, PopupLayout, PopupState, PopupTab,
     SettingsSection, POPUP_HEIGHT, POPUP_WIDTH,
 };
+use updater::{UpdateStatus, UpdaterEvent};
 
 const WM_ALERTS_READY: u32 = WM_APP + 1;
 const WM_GEO_READY: u32 = WM_APP + 2;
 const WM_TRAY_ICON: u32 = WM_APP + 3;
 const WM_PROBE_READY: u32 = WM_APP + 4;
 const WM_THREATS_READY: u32 = WM_APP + 5;
+const WM_UPDATE_EVENT: u32 = WM_APP + 6;
 
 const TIMER_POLL: usize = 1;
 const TIMER_MAINTAIN: usize = 2;
 const TIMER_THEME: usize = 3;
 const TIMER_TOPMOST: usize = 4;
+const TIMER_UPDATE_CHECK: usize = 5;
 
 const MENU_OPEN: usize = 101;
 const MENU_COLLAPSE: usize = 102;
@@ -134,6 +138,7 @@ static FETCH_BUSY: AtomicBool = AtomicBool::new(false);
 static GEO_BUSY: AtomicBool = AtomicBool::new(false);
 static PROBE_BUSY: AtomicBool = AtomicBool::new(false);
 static THREAT_BUSY: AtomicBool = AtomicBool::new(false);
+static UPDATE_BUSY: AtomicBool = AtomicBool::new(false);
 
 struct AppState {
     d2d: D2dContext,
@@ -168,6 +173,11 @@ struct AppState {
     threat_rx: mpsc::Receiver<ThreatFeedFetchResult>,
     threat_tx: mpsc::Sender<ThreatFeedFetchResult>,
     last_threat_fetch: Option<Instant>,
+    update_status: UpdateStatus,
+    update_rx: mpsc::Receiver<UpdaterEvent>,
+    update_tx: mpsc::Sender<UpdaterEvent>,
+    notified_update_version: Option<String>,
+    initial_update_timer_done: bool,
     tray_icon: HICON,
     tray_level: Option<AlertLevel>,
 }
@@ -308,7 +318,49 @@ fn render_popup(app: &mut AppState) {
         &app.feed,
         &app.probe_results,
         PROBE_BUSY.load(Ordering::SeqCst),
+        &app.update_status,
     );
+}
+
+fn trigger_update_check(app: &mut AppState, manual: bool) {
+    if UPDATE_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if manual {
+        app.update_status = UpdateStatus::Checking;
+        render_popup(app);
+    }
+    let tx = app.update_tx.clone();
+    let hwnd_raw = app.pill_hwnd.0 as isize;
+    thread::spawn(move || {
+        let result = updater::check_for_update();
+        let _ = tx.send(UpdaterEvent::CheckResult { result, manual });
+        UPDATE_BUSY.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_UPDATE_EVENT, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+fn trigger_update_install(app: &mut AppState, info: updater::ReleaseInfo) {
+    if UPDATE_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let version = info.version.clone();
+    app.update_status = UpdateStatus::Downloading {
+        version: version.clone(),
+    };
+    render_popup(app);
+    let tx = app.update_tx.clone();
+    let hwnd_raw = app.pill_hwnd.0 as isize;
+    thread::spawn(move || {
+        let result = updater::download_verify_and_launch(&info);
+        let _ = tx.send(UpdaterEvent::InstallResult { version, result });
+        UPDATE_BUSY.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_UPDATE_EVENT, WPARAM(0), LPARAM(0));
+        }
+    });
 }
 
 fn trigger_probe(app: &mut AppState) {
@@ -1251,7 +1303,63 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                             );
                         }
                     }
+                    if a.cfg.auto_update && !matches!(st.level, AlertLevel::Alert | AlertLevel::Warning) {
+                        if let UpdateStatus::DeferredForAlert(info) = a.update_status.clone() {
+                            trigger_update_install(a, info);
+                        }
+                    }
                 }
+            });
+            LRESULT(0)
+        }
+        WM_UPDATE_EVENT => {
+            with_app(|a| {
+                while let Ok(ev) = a.update_rx.try_recv() {
+                    match ev {
+                        UpdaterEvent::CheckResult { result: Ok(Some(info)), manual } => {
+                            if a.cfg.auto_update && !manual {
+                                let cur = evaluate_region_status(&a.cfg.region_id, a.snapshot.as_ref(), None);
+                                if matches!(cur.level, AlertLevel::Alert | AlertLevel::Warning) {
+                                    a.update_status = UpdateStatus::DeferredForAlert(info);
+                                } else {
+                                    trigger_update_install(a, info);
+                                }
+                            } else {
+                                let ver = info.version.clone();
+                                a.update_status = UpdateStatus::Available(info);
+                                if a.notified_update_version.as_deref() != Some(ver.as_str()) {
+                                    a.notified_update_version = Some(ver.clone());
+                                    let en = a.cfg.is_en();
+                                    let title = if en { "Update available" } else { "Доступне оновлення" };
+                                    let body = if en {
+                                        format!("Version v{ver} is ready. Open Settings to install.")
+                                    } else {
+                                        format!("Версія v{ver} готова. Відкрийте налаштування, щоб оновити.")
+                                    };
+                                    show_tray_notification(a.pill_hwnd, title, &body, AlertLevel::Clear);
+                                }
+                            }
+                        }
+                        UpdaterEvent::CheckResult { result: Ok(None), .. } => {
+                            a.update_status = UpdateStatus::UpToDate;
+                        }
+                        UpdaterEvent::CheckResult { result: Err(e), manual } => {
+                            log_warn(&format!("Update check failed: {e}"));
+                            if manual {
+                                a.update_status = UpdateStatus::Error(e);
+                            }
+                        }
+                        UpdaterEvent::InstallResult { version, result: Ok(()) } => {
+                            log_info(&format!("Launched silent installer for v{version}"));
+                            a.update_status = UpdateStatus::Installing { version };
+                        }
+                        UpdaterEvent::InstallResult { version, result: Err(e) } => {
+                            log_warn(&format!("Update install v{version} failed: {e}"));
+                            a.update_status = UpdateStatus::Error(e);
+                        }
+                    }
+                }
+                render_popup(a);
             });
             LRESULT(0)
         }
@@ -1384,6 +1492,17 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         }
                     });
                 }
+                TIMER_UPDATE_CHECK => {
+                    with_app(|a| {
+                        if !a.initial_update_timer_done {
+                            a.initial_update_timer_done = true;
+                            unsafe {
+                                let _ = SetTimer(a.pill_hwnd, TIMER_UPDATE_CHECK, 6 * 3600 * 1000, None);
+                            }
+                        }
+                        trigger_update_check(a, false);
+                    });
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -1481,6 +1600,7 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let _ = KillTimer(hwnd, TIMER_MAINTAIN);
             let _ = KillTimer(hwnd, TIMER_THEME);
             let _ = KillTimer(hwnd, TIMER_TOPMOST);
+            let _ = KillTimer(hwnd, TIMER_UPDATE_CHECK);
             with_app(remove_tray_icon);
             PostQuitMessage(0);
             LRESULT(0)
@@ -1947,6 +2067,24 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     }
                     PopupHit::ChkCollapse => { apply_action_menu(a, MENU_COLLAPSE); ClickOut::None }
                     PopupHit::ChkAutostart => { apply_action_menu(a, MENU_AUTOSTART); ClickOut::None }
+                    PopupHit::ChkAutoUpdate => {
+                        a.cfg.auto_update = !a.cfg.auto_update;
+                        a.cfg.save();
+                        render_popup(a);
+                        ClickOut::None
+                    }
+                    PopupHit::UpdateAction => {
+                        match a.update_status.clone() {
+                            UpdateStatus::Available(info) | UpdateStatus::DeferredForAlert(info) => {
+                                trigger_update_install(a, info);
+                            }
+                            UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error(_) => {
+                                trigger_update_check(a, true);
+                            }
+                            _ => {}
+                        }
+                        ClickOut::None
+                    }
                     PopupHit::LangUk => { apply_action_menu(a, MENU_LANG_UK); ClickOut::None }
                     PopupHit::LangEn => { apply_action_menu(a, MENU_LANG_EN); ClickOut::None }
                     PopupHit::Quit => ClickOut::Quit(a.pill_hwnd),
@@ -2065,6 +2203,7 @@ fn main() {
         }
     }
 
+    updater::cleanup_old_temp_installers();
     let mut cfg = WidgetConfig::load();
     cfg.autostart = is_autostart_enabled();
     log_info("Starting native Rust TryvogaWidget (Win32 + Direct2D)");
@@ -2142,6 +2281,7 @@ fn main() {
         let (geo_tx, geo_rx) = mpsc::channel();
         let (probe_tx, probe_rx) = mpsc::channel();
         let (threat_tx, threat_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
 
         let feed = match EventFeed::open(&config::get_events_db_path()) {
             Ok(f) => {
@@ -2187,6 +2327,11 @@ fn main() {
             threat_rx,
             threat_tx,
             last_threat_fetch: None,
+            update_status: UpdateStatus::Idle,
+            update_rx,
+            update_tx,
+            notified_update_version: None,
+            initial_update_timer_done: false,
             tray_icon: HICON::default(),
             tray_level: None,
         };
@@ -2201,6 +2346,7 @@ fn main() {
         let _ = SetTimer(pill_hwnd, TIMER_MAINTAIN, 1500, None);
         let _ = SetTimer(pill_hwnd, TIMER_THEME, 4000, None);
         let _ = SetTimer(pill_hwnd, TIMER_TOPMOST, 200, None);
+        let _ = SetTimer(pill_hwnd, TIMER_UPDATE_CHECK, 20_000, None);
 
         trigger_fetch(&state);
         trigger_threat_fetch(&mut state);

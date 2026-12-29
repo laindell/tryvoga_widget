@@ -58,6 +58,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\tryvoga_widget.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,Віджет Тривога}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\tryvoga_widget.exe"; WorkingDir: "{app}"; Flags: nowait skipifnotsilent
 
 [Code]
 procedure StopRunningWidget();

@@ -172,6 +172,8 @@ pub struct WidgetConfig {
     pub compact_mode: bool,
     #[serde(default = "default_threat_source")]
     pub threat_source: String,
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
 }
 
 impl Default for WidgetConfig {
@@ -200,6 +202,7 @@ impl Default for WidgetConfig {
             notify_source_error: true,
             compact_mode: false,
             threat_source: default_threat_source(),
+            auto_update: true,
         }
     }
 }
